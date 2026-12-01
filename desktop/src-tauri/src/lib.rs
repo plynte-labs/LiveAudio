@@ -96,7 +96,6 @@ pub fn run() {
             commands::cancel_nvidia_runtime_install,
             commands::get_obs_overlay_info,
             commands::export_diagnostics,
-            commands::send_test_subtitle,
             commands::open_session_folder,
             commands::open_author_profile,
             commands::open_nvidia_license_url,

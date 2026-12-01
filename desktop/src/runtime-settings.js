@@ -167,25 +167,33 @@ export function bindTabNavigation(tablist, { canLeave, onActivate } = {}) {
   });
 }
 
-export function hardwareStatusLabel(status) {
-  const runtimeLabel = status.is_running ? 'Activo' : 'Configurado';
-  let deviceLabel = (status.device || 'cpu').toUpperCase();
+/** Model, device and audio input of the current status as separate display values. */
+export function hardwareStatusParts(status) {
+  let device = (status.device || 'cpu').toUpperCase();
 
   if (status.is_running && status.effective_device) {
     const eff = String(status.effective_device).toLowerCase();
     if (eff === 'cuda') {
-      deviceLabel = 'GPU (CUDA)';
+      device = 'GPU (CUDA)';
     } else if (eff === 'directml' || eff === 'dml') {
-      deviceLabel = 'GPU (DirectML)';
+      device = 'GPU (DirectML)';
     } else if (eff === 'cpu') {
-      deviceLabel = status.fallback_occurred ? 'CPU (Fallback)' : 'CPU';
+      device = status.fallback_occurred ? 'CPU (Fallback)' : 'CPU';
     } else {
-      deviceLabel = status.effective_device.toUpperCase();
+      device = status.effective_device.toUpperCase();
     }
   }
 
-  const modelPart = (status.model_size || '').split(' ')[0] || 'base';
-  return `${runtimeLabel}: ${modelPart} | ${deviceLabel} | ${status.active_device || 'Default input'}`;
+  return {
+    model: (status.model_size || '').split(' ')[0] || 'base',
+    device,
+    input: status.active_device || 'Default input',
+  };
+}
+
+export function hardwareStatusLabel(status) {
+  const { model, device, input } = hardwareStatusParts(status);
+  return `${model} | ${device} | ${input}`;
 }
 
 /** i18n key for a live audio capture state worth surfacing, or '' while capturing or stopped. */
@@ -331,7 +339,7 @@ export const ADVANCED_KEYS = Object.freeze([
 // Defaults of the Advanced keys, same as LiveAudioConfig::default (cpu_threads is half the cores).
 export function advancedDefaults(cores = 4) {
   return {
-    model_size: 'small (Balance CPU)', device: 'cpu', cpu_threads: Math.max(1, Math.floor(cores / 2)), cpu_threads_auto: true, asr_backend: 'auto',
+    model_size: 'parakeet (Multilingüe ES/EN, CPU)', device: 'cpu', cpu_threads: Math.max(1, Math.floor(cores / 2)), cpu_threads_auto: true, asr_backend: 'auto',
     silence_timeout: 0.5, max_chunk_duration: 3.0, transcription_purpose: 'subtitles', vad_speech_pad_ms: 200, vad_threshold: 0.5, rnnoise_enabled: false,
     live_partial_subtitles_enabled: false, subtitle_backlog_policy: 'auto', subtitle_max_live_delay_sec: 10.0,
     subtitle_catchup_interval_sec: 1.5, ws_port: 8765, acoustic_events_enabled: false, mcp_style_enabled: false, mcp_system_enabled: false, check_updates_enabled: true,
@@ -344,8 +352,8 @@ export function advancedDefaults(cores = 4) {
 export const TAB_RESETS = Object.freeze({
   'tab-subtitles': {
     title: 'tab_subtitles',
-    labels: ['lbl_display_mode', 'lbl_ribbon_lines'],
-    defaults: () => ({ subtitle_display_mode: 'adaptive', subtitle_ribbon_max_lines: 3 }),
+    labels: ['lbl_display_mode', 'lbl_ribbon_lines', 'lbl_ribbon_order', 'lbl_reading_cps', 'lbl_min_duration', 'lbl_max_duration'],
+    defaults: () => ({ subtitle_display_mode: 'adaptive', subtitle_ribbon_max_lines: 3, subtitle_ribbon_order: 'newest_top', subtitle_reading_cps: 15, subtitle_min_duration_sec: 5, subtitle_max_duration_sec: 15 }),
   },
   'tab-advanced': {
     title: 'tab_advanced',
@@ -372,6 +380,31 @@ export function advancedView(config) {
   view.prompt_en = String(config?.whisper_context_prompt_en ?? '').trim();
   return view;
 }
+
+// Comparable views of the other editable tabs, each limited to the fields that tab owns. Home ignores the audio device
+// when the saved config has none (the form then shows the first device without the user choosing it).
+function setupView(config, saved) {
+  return {
+    asr_language: config?.asr_language || 'es',
+    follow_opencohost_language: Boolean(config?.follow_opencohost_language),
+    profile: config?.profile_mode === 'custom' ? 'custom' : (config?.selected_profile_id || 'parakeet_recommended'),
+    audio_device: saved?.audio_device ? (config?.audio_device?.id ?? null) : null,
+  };
+}
+
+function subtitlesView(config) {
+  return {
+    mode: config?.subtitle_display_mode || 'adaptive',
+    lines: Number(config?.subtitle_ribbon_max_lines || 3),
+    order: config?.subtitle_ribbon_order || 'newest_top',
+    cps: Number(config?.subtitle_reading_cps || 15),
+    min: Number(config?.subtitle_min_duration_sec || 5),
+    max: Number(config?.subtitle_max_duration_sec || 15),
+  };
+}
+
+// Tab id -> comparable view of its fields. Style is compared by the Style panel (it works from the preview controls).
+export const TAB_VIEWS = Object.freeze({ 'tab-setup': setupView, 'tab-subtitles': subtitlesView, 'tab-advanced': advancedView });
 
 // Event-log lines. Known setup phases are translated by their stable code; any other phase and every
 // error detail keeps the backend text as a raw diagnostic.

@@ -12,7 +12,7 @@ pub mod traits;
 pub use error::NetworkError;
 pub use health::{format_ndjson_event, HealthFileWriter, NetworkHealthReport, NetworkMetrics};
 pub use protocol::{
-    scrub_wire_json, HelloMessage, SubtitleWireMessage, ThemeWireMessage, WsPortWireEvent,
+    scrub_wire_json, DisplayWireMessage, HelloMessage, SubtitleWireMessage, ThemeWireMessage, WsPortWireEvent,
     WS_APP_NAME, WS_PROTO_VERSION,
 };
 pub use replay::{
