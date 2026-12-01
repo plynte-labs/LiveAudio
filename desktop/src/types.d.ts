@@ -74,6 +74,10 @@ export interface LiveAudioConfig {
   subtitle_presets: { name: string; tokens: Record<string, string> }[];
   subtitle_display_mode: 'single' | 'ribbon' | 'adaptive';
   subtitle_ribbon_max_lines: number;
+  subtitle_ribbon_order: 'newest_top' | 'newest_bottom';
+  subtitle_reading_cps: number;
+  subtitle_min_duration_sec: number;
+  subtitle_max_duration_sec: number;
   subtitle_backlog_policy: 'auto' | 'live_only' | 'send_all';
   subtitle_max_live_delay_sec: number;
   subtitle_catchup_interval_sec: number;

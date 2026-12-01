@@ -65,7 +65,6 @@ export const SUBTITLE_STYLE_DEFAULTS = Object.freeze({
   backgroundOpacity: 0.7,
   animation: 'pop',
   animationDuration: 0.3,
-  lifetime: 5, // s on screen
   letterSpacing: 0, // px; 0 is the token's `normal`
   wordSpacing: 0, // px; 0 is the token's `normal`
 });
@@ -73,8 +72,6 @@ export const SUBTITLE_STYLE_DEFAULTS = Object.freeze({
 // Slider range in px. Inside the Rust clamp (-5..20) and the overlay's spacing check.
 export const SUBTITLE_LETTER_SPACING = Object.freeze({ min: -2, max: 10, step: 0.5 });
 export const SUBTITLE_WORD_SPACING = Object.freeze({ min: -2, max: 20, step: 0.5 });
-
-export const SUBTITLE_LIFETIME = Object.freeze({ min: 1.5, max: 15, step: 0.5 });
 
 export const SUBTITLE_WEIGHT_OPTIONS = Object.freeze(['400', '700', '900']);
 export const SUBTITLE_ANIMATION_OPTIONS = Object.freeze(['pop', 'fade', 'none']);
@@ -88,7 +85,6 @@ const CONTROLLED_TOKENS = Object.freeze([
   '--sub-bg',
   '--sub-animation',
   '--sub-animation-duration',
-  '--sub-lifetime',
   '--sub-letter-spacing',
   '--sub-word-spacing',
 ]);
@@ -159,8 +155,6 @@ export function themeFromControls(controls, currentTokens = {}) {
   if (Number.isFinite(duration) && duration !== defaults.animationDuration) {
     theme['--sub-animation-duration'] = `${duration}s`;
   }
-  const life = clamp(Math.round(Number(values.lifetime) / SUBTITLE_LIFETIME.step) * SUBTITLE_LIFETIME.step, SUBTITLE_LIFETIME.min, SUBTITLE_LIFETIME.max);
-  if (Number.isFinite(life) && life !== defaults.lifetime) theme['--sub-lifetime'] = `${life}s`;
   const { min, max, step } = SUBTITLE_LETTER_SPACING;
   const spacing = clamp(Math.round(Number(values.letterSpacing) / step) * step, min, max);
   if (Number.isFinite(spacing) && spacing !== defaults.letterSpacing) theme['--sub-letter-spacing'] = `${spacing}px`;
@@ -185,7 +179,6 @@ export function controlsFromTheme(tokens = {}) {
     backgroundOpacity: background ? background.alpha : defaults.backgroundOpacity,
     animation: pick(tokens['--sub-animation'], SUBTITLE_ANIMATION_OPTIONS, defaults.animation),
     animationDuration: parseUnit(tokens['--sub-animation-duration'], 's') ?? defaults.animationDuration,
-    lifetime: clamp(parseUnit(tokens['--sub-lifetime'], 's') ?? defaults.lifetime, SUBTITLE_LIFETIME.min, SUBTITLE_LIFETIME.max),
     letterSpacing: parseLetterSpacing(tokens['--sub-letter-spacing']) ?? defaults.letterSpacing,
     wordSpacing: parseWordSpacing(tokens['--sub-word-spacing']) ?? defaults.wordSpacing,
   };
@@ -243,8 +236,8 @@ export function previewWordDelays(style, count) {
   return Array.from({ length: count }, (_, index) => index * step);
 }
 
-/** How long Play holds the line: the time on screen, capped so a preview never drags. */
-export const previewHoldMs = (lifetimeSeconds) => Math.min(lifetimeSeconds * 1000, 3000);
+/** How long Play holds the line, so a preview never drags. */
+export const PREVIEW_HOLD_MS = 3000;
 
 // The preview applies a theme to its container the way the overlay's applyTheme applies it to
 // <html>, so the shared overlay CSS (desktop/src/overlay-preview.css) resolves identically.
