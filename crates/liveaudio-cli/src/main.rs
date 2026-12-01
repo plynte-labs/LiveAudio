@@ -822,6 +822,9 @@ async fn run_service(
         {
             eprintln!("Could not send the subtitle theme: {error}");
         }
+        if let Err(error) = ws.broadcast_display(&liveaudio_network::DisplayWireMessage::from_config(&config)) {
+            eprintln!("Could not send the subtitle display settings: {error}");
+        }
     }
 
     if let Some(effective_port) = effective_port {

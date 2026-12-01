@@ -38,6 +38,7 @@ pub static VALID_SUBTITLE_STYLES: &[&str] = &[
     "typewriter",
 ];
 pub static VALID_SUBTITLE_DISPLAY_MODES: &[&str] = &["single", "ribbon", "adaptive"];
+pub static VALID_SUBTITLE_RIBBON_ORDERS: &[&str] = &["newest_top", "newest_bottom"];
 pub static VALID_BACKLOG_POLICIES: &[&str] = &["auto", "live_only", "send_all"];
 pub static VALID_DIAGNOSTICS_LEVELS: &[&str] = &["off", "minimal", "deep"];
 pub static VALID_TRANSCRIPTION_PURPOSES: &[&str] = &["subtitles", "transcription", "combined"];
@@ -191,6 +192,18 @@ pub struct LiveAudioConfig {
     #[serde(default = "default_subtitle_ribbon_max_lines")]
     pub subtitle_ribbon_max_lines: u32,
 
+    /// Ribbon stacking direction: `newest_top` or `newest_bottom`.
+    #[serde(default = "default_subtitle_ribbon_order")]
+    pub subtitle_ribbon_order: String,
+
+    /// Reading-speed on-screen time per line: `clamp(chars / cps, min, max)` seconds.
+    #[serde(default = "default_subtitle_min_duration_sec")]
+    pub subtitle_min_duration_sec: f32,
+    #[serde(default = "default_subtitle_max_duration_sec")]
+    pub subtitle_max_duration_sec: f32,
+    #[serde(default = "default_subtitle_reading_cps")]
+    pub subtitle_reading_cps: u32,
+
     #[serde(default = "default_subtitle_backlog_policy")]
     pub subtitle_backlog_policy: String,
 
@@ -328,7 +341,8 @@ fn default_asr_backend() -> String {
     "auto".to_string()
 }
 fn default_model_size() -> String {
-    "small (Balance CPU)".to_string()
+    // Parakeet, the model of the default `parakeet_recommended` profile.
+    VALID_MODELS[4].to_string()
 }
 fn default_blacklist() -> String {
     DEFAULT_BLACKLIST.to_string()
@@ -344,6 +358,18 @@ fn default_subtitle_display_mode() -> String {
 }
 fn default_subtitle_ribbon_max_lines() -> u32 {
     3
+}
+fn default_subtitle_ribbon_order() -> String {
+    "newest_top".to_string()
+}
+fn default_subtitle_min_duration_sec() -> f32 {
+    5.0
+}
+fn default_subtitle_max_duration_sec() -> f32 {
+    15.0
+}
+fn default_subtitle_reading_cps() -> u32 {
+    15
 }
 fn default_subtitle_backlog_policy() -> String {
     "auto".to_string()
@@ -382,7 +408,7 @@ fn default_asr_decode_timeout_sec() -> u32 {
     ASR_DECODE_TIMEOUT_DEFAULT_SEC
 }
 fn default_selected_profile_id() -> String {
-    "balanced".to_string()
+    "parakeet_recommended".to_string()
 }
 fn default_profile_mode() -> String {
     "preset".to_string()
@@ -425,6 +451,10 @@ impl Default for LiveAudioConfig {
             subtitle_theme: BTreeMap::new(),
             subtitle_presets: Vec::new(),
             subtitle_ribbon_max_lines: default_subtitle_ribbon_max_lines(),
+            subtitle_ribbon_order: default_subtitle_ribbon_order(),
+            subtitle_min_duration_sec: default_subtitle_min_duration_sec(),
+            subtitle_max_duration_sec: default_subtitle_max_duration_sec(),
+            subtitle_reading_cps: default_subtitle_reading_cps(),
             subtitle_backlog_policy: default_subtitle_backlog_policy(),
             subtitle_max_live_delay_sec: default_subtitle_max_live_delay_sec(),
             subtitle_catchup_interval_sec: default_subtitle_catchup_interval_sec(),
@@ -659,6 +689,26 @@ impl LiveAudioConfig {
         let clamped_lines = self.subtitle_ribbon_max_lines.clamp(1, 8);
         if self.subtitle_ribbon_max_lines != clamped_lines {
             self.subtitle_ribbon_max_lines = clamped_lines;
+            updated = true;
+        }
+
+        // subtitle_ribbon_order
+        if !VALID_SUBTITLE_RIBBON_ORDERS.contains(&self.subtitle_ribbon_order.as_str()) {
+            self.subtitle_ribbon_order = default_subtitle_ribbon_order();
+            updated = true;
+        }
+
+        // subtitle_min_duration_sec (1 to 30), subtitle_max_duration_sec (2 to 60, >= min), subtitle_reading_cps (5 to 40)
+        let min_sec = clamp_tenth(self.subtitle_min_duration_sec, 1.0, 30.0, default_subtitle_min_duration_sec());
+        let max_sec = clamp_tenth(self.subtitle_max_duration_sec, 2.0, 60.0, default_subtitle_max_duration_sec()).max(min_sec);
+        let cps = self.subtitle_reading_cps.clamp(5, 40);
+        if self.subtitle_min_duration_sec != min_sec
+            || self.subtitle_max_duration_sec != max_sec
+            || self.subtitle_reading_cps != cps
+        {
+            self.subtitle_min_duration_sec = min_sec;
+            self.subtitle_max_duration_sec = max_sec;
+            self.subtitle_reading_cps = cps;
             updated = true;
         }
 
@@ -913,6 +963,14 @@ pub fn save_config(config: &LiveAudioConfig) -> io::Result<bool> {
     res.map(|_| true)
 }
 
+/// Clamps to `[lo, hi]` and rounds to one decimal; a non-finite value takes `fallback`.
+fn clamp_tenth(value: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if !value.is_finite() {
+        return fallback;
+    }
+    (value.clamp(lo, hi) * 10.0).round() / 10.0
+}
+
 /// Loads config from an arbitrary file path.
 pub fn load_from_path(path: &Path) -> io::Result<LiveAudioConfig> {
     let mut file = OpenOptions::new().read(true).open(path)?;
@@ -948,6 +1006,17 @@ pub fn load_from_path(path: &Path) -> io::Result<LiveAudioConfig> {
             "max_chunk_duration".to_string(),
             serde_json::json!(max_chunk_bounds(purpose).1),
         );
+    }
+    // Before the reading-speed setting, the theme's `--sub-lifetime` was the fixed time on screen.
+    if !fields.contains_key("subtitle_min_duration_sec") {
+        let lifetime = fields
+            .get("subtitle_theme")
+            .and_then(|theme| theme.get("--sub-lifetime"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|v| v.trim_end_matches('s').parse::<f64>().ok());
+        if let Some(sec) = lifetime {
+            fields.insert("subtitle_min_duration_sec".to_string(), serde_json::json!(sec));
+        }
     }
     // A pre-existing choice of threads stays manual; only a default-valued one becomes automatic.
     if !fields.contains_key("cpu_threads_auto") {
@@ -1029,6 +1098,24 @@ mod tests {
     }
 
     #[test]
+    fn fresh_default_matches_the_parakeet_recommended_preset_and_existing_profiles_stay() {
+        let cfg = LiveAudioConfig::default();
+        assert_eq!(cfg.selected_profile_id, "parakeet_recommended");
+        assert!(cfg.model_size.starts_with("parakeet"));
+        assert_eq!(cfg.device, "cpu");
+        assert_eq!(cfg.silence_timeout, 0.5);
+        assert_eq!(cfg.subtitle_backlog_policy, "auto");
+        assert_eq!(cfg.subtitle_max_live_delay_sec, 10.0);
+        assert_eq!(cfg.subtitle_catchup_interval_sec, 1.5);
+        let mut fresh = cfg.clone();
+        assert!(!fresh.normalize(), "a fresh default needs no normalization");
+        let existing: LiveAudioConfig =
+            serde_json::from_str(r#"{"selected_profile_id": "balanced", "model_size": "small (Balance CPU)"}"#).unwrap();
+        assert_eq!(existing.selected_profile_id, "balanced");
+        assert_eq!(existing.model_size, "small (Balance CPU)");
+    }
+
+    #[test]
     fn test_default_config_fields() {
         let cfg = LiveAudioConfig::default();
         assert_eq!(cfg.device, "cpu");
@@ -1037,6 +1124,7 @@ mod tests {
         assert_eq!(cfg.subtitle_style, "default");
         assert_eq!(cfg.subtitle_display_mode, "adaptive");
         assert_eq!(cfg.subtitle_ribbon_max_lines, 3);
+        assert_eq!(cfg.subtitle_ribbon_order, "newest_top");
         assert_eq!(cfg.vad_speech_pad_ms, 200);
         assert_eq!(cfg.vad_threshold, 0.5);
         assert_eq!(cfg.silence_timeout, 0.5);
@@ -1140,6 +1228,7 @@ mod tests {
         cfg.device = "invalid_device".to_string();
         cfg.ws_port = 0;
         cfg.subtitle_ribbon_max_lines = 99;
+        cfg.subtitle_ribbon_order = "sideways".to_string();
         cfg.silence_timeout = 10.0;
         cfg.vad_speech_pad_ms = 9999;
         cfg.vad_threshold = 1.5;
@@ -1151,6 +1240,7 @@ mod tests {
         assert_eq!(cfg.ws_port, 8765);
         assert_eq!(cfg.ws_allowed_loopback_ports, vec![1420]);
         assert_eq!(cfg.subtitle_ribbon_max_lines, 8);
+        assert_eq!(cfg.subtitle_ribbon_order, "newest_top");
         assert_eq!(cfg.silence_timeout, 2.0);
         assert_eq!(cfg.vad_speech_pad_ms, 500);
         assert_eq!(cfg.vad_threshold, 0.9);
@@ -1432,6 +1522,41 @@ mod tests {
         assert_eq!(cfg.cpu_threads, default_cpu_threads());
         assert_eq!(cfg.device, "cuda");
         assert!(!cfg.obs_enabled);
+    }
+
+    #[test]
+    fn reading_speed_defaults_normalize_and_migrate_from_the_theme_lifetime() {
+        let d = LiveAudioConfig::default();
+        assert_eq!((d.subtitle_min_duration_sec, d.subtitle_max_duration_sec, d.subtitle_reading_cps), (5.0, 15.0, 15));
+
+        let mut cfg = LiveAudioConfig::default();
+        cfg.subtitle_min_duration_sec = 0.1;
+        cfg.subtitle_max_duration_sec = 999.0;
+        cfg.subtitle_reading_cps = 1;
+        assert!(cfg.normalize());
+        assert_eq!((cfg.subtitle_min_duration_sec, cfg.subtitle_max_duration_sec, cfg.subtitle_reading_cps), (1.0, 60.0, 5));
+
+        let mut cfg = LiveAudioConfig::default();
+        cfg.subtitle_min_duration_sec = 20.0;
+        cfg.subtitle_max_duration_sec = 10.0;
+        cfg.subtitle_reading_cps = 400;
+        cfg.normalize();
+        assert_eq!((cfg.subtitle_min_duration_sec, cfg.subtitle_max_duration_sec, cfg.subtitle_reading_cps), (20.0, 20.0, 40));
+
+        let mut cfg = LiveAudioConfig::default();
+        cfg.subtitle_min_duration_sec = f32::NAN;
+        cfg.normalize();
+        assert_eq!(cfg.subtitle_min_duration_sec, 5.0);
+
+        let old = load_json("lifetime-migration", r#"{"subtitle_theme": {"--sub-lifetime": "8s"}}"#).unwrap();
+        assert_eq!(old.subtitle_min_duration_sec, 8.0);
+        let explicit = load_json(
+            "lifetime-explicit",
+            r#"{"subtitle_min_duration_sec": 3.0, "subtitle_theme": {"--sub-lifetime": "8s"}}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit.subtitle_min_duration_sec, 3.0);
+        assert_eq!(load_json("lifetime-none", "{}").unwrap().subtitle_min_duration_sec, 5.0);
     }
 
     #[test]

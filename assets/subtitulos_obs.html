@@ -18,7 +18,7 @@
             --sub-border: none;
             --sub-padding: 10px 20px;
             --sub-animation-duration: 0.3s;
-            /* Time on screen (s). The overlay JS reads the same token (default SUB_LIFETIME_MS).
+            /* Time on screen (s). The overlay JS reads the same token (fallback minimum, see DEFAULT_MIN_MS).
                The box enter/exit uses --sub-animation-duration, never the dwell time.
                Gentle Material-style easing avoids the abrupt snap on stacked changes. */
             --sub-lifetime: 5s;
@@ -51,14 +51,17 @@
             margin-bottom: 50px;
         }
 
-        /* --- RIBBON: stack vertical, mas reciente ARRIBA (OD-1) --- */
-        /* Aislado a UNA regla de direccion: un futuro flip a newest-bottom
-           es cambiar column-reverse por column, sin impacto en el JS. */
+        /* --- RIBBON: stack vertical, mas reciente ARRIBA por defecto (OD-1) --- */
+        /* La direccion es UNA regla: newest-bottom cambia column-reverse por column,
+           sin impacto en el JS (el DOM sigue en orden [antigua..nueva]). */
         #subtitle-container.ribbon-active {
             display: flex;
             flex-direction: column-reverse;
             align-items: center;
             gap: 8px;
+        }
+        #subtitle-container.ribbon-active.ribbon-newest-bottom {
+            flex-direction: column;
         }
 
         /* SUBTITLE-STYLE:BEGIN */
@@ -343,8 +346,16 @@
         const VALID_STYLES = new Set(['default', 'karaoke', 'neon', 'minimal', 'bold', 'rgb', 'typewriter']);
         const MAX_SUBTITLE_CHARS = 600;
         const VALID_DISPLAY_MODES = new Set(['single', 'ribbon', 'adaptive']);
-        const SUB_LIFETIME_MS = 5000; // vida por defecto de cada linea (Track C); --sub-lifetime la sustituye
-        let subLifetimeMs = SUB_LIFETIME_MS;
+        // Tiempo en pantalla por velocidad de lectura: clamp(caracteres / cps, min, max).
+        // Prioridad: URL (?min= ?max= ?cps=, en segundos) > mensaje `display` > token --sub-lifetime
+        // (solo minimo, compatibilidad con apps antiguas) > valores por defecto.
+        const DEFAULT_MIN_MS = 5000;
+        const DEFAULT_MAX_MS = 15000;
+        const DEFAULT_READING_CPS = 15;
+        let themeMinMs = null;      // --sub-lifetime del tema, en ms
+        let displayMinMs = null;    // min_duration_sec del mensaje display, en ms
+        let displayMaxMs = null;
+        let displayCps = null;
         let boxExitMs = 300; // --sub-animation-duration en ms; 0 con animacion none
         const RIBBON_MIN_LINES = 1;
         const RIBBON_MAX_LINES_CEILING = 8;
@@ -362,6 +373,8 @@
         // resolvedMode es leido en enqueueSubtitle (no es una variable muerta como currentStyle).
         const urlMode = urlParams.get('mode');
         let resolvedMode = (urlMode && VALID_DISPLAY_MODES.has(urlMode)) ? urlMode : 'adaptive';
+        // Una URL explicita manda sobre el mensaje WebSocket `display` (override por fuente de OBS).
+        const urlModeSet = !!(urlMode && VALID_DISPLAY_MODES.has(urlMode));
 
         // ?lines=N override del cap visible, clamp defensivo 1..8 (la autoridad es config.py).
         function resolveRibbonMaxLines(raw) {
@@ -372,6 +385,42 @@
         let ribbonMaxLines = urlParams.has('lines')
             ? resolveRibbonMaxLines(urlParams.get('lines'))
             : RIBBON_DEFAULT_LINES;
+
+        const urlLinesSet = urlParams.has('lines');
+
+        // Cota defensiva: la autoridad es el config de Rust; un valor invalido se ignora.
+        function boundedNumber(raw, lo, hi) {
+            if (raw === null || raw === undefined || raw === '') return null;
+            const n = Number(raw);
+            return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : null;
+        }
+        const READING_LIMITS = { min: [1, 30], max: [2, 60], cps: [5, 40] };
+        const secondsToMs = (v) => (v === null ? null : v * 1000);
+        const urlMinMs = secondsToMs(boundedNumber(urlParams.get('min'), ...READING_LIMITS.min));
+        const urlMaxMs = secondsToMs(boundedNumber(urlParams.get('max'), ...READING_LIMITS.max));
+        const urlCps = boundedNumber(urlParams.get('cps'), ...READING_LIMITS.cps);
+        function minDwellMs() { return urlMinMs ?? displayMinMs ?? themeMinMs ?? DEFAULT_MIN_MS; }
+        // Tiempo en pantalla de una linea. Cuenta desde que se muestra: el reveal por palabra
+        // (<= REVEAL_BUDGET_MS) ocurre dentro de este margen y no se suma.
+        function dwellMs(text) {
+            const min = minDwellMs();
+            const max = Math.max(urlMaxMs ?? displayMaxMs ?? DEFAULT_MAX_MS, min);
+            const cps = urlCps ?? displayCps ?? DEFAULT_READING_CPS;
+            return Math.min(max, Math.max(min, Math.round(text.length / cps * 1000)));
+        }
+
+        // ?order=newest_bottom|newest_top: direccion del ribbon (por defecto newest_top).
+        const VALID_RIBBON_ORDERS = new Set(['newest_top', 'newest_bottom']);
+        const urlOrder = urlParams.get('order');
+        const urlOrderSet = !!(urlOrder && VALID_RIBBON_ORDERS.has(urlOrder));
+        function setNewestBottom(on) {
+            if (on) {
+                container.classList.add('ribbon-newest-bottom');
+            } else {
+                container.classList.remove('ribbon-newest-bottom');
+            }
+        }
+        setNewestBottom(urlOrder === 'newest_bottom');
 
         // Estado de la maquina adaptativa SINGLE<->RIBBON (solo si resolvedMode === 'adaptive').
         let adaptiveState = 'SINGLE';
@@ -387,7 +436,7 @@
         // ventana que EXCEDE el espaciado inter-replay, derivada de catchup_interval_sec.
         const REPLAY_IDLE_FLOOR_MS = 1500;   // piso de inactividad (>= 1 intervalo default)
         const REPLAY_IDLE_MARGIN_MS = 1000;  // margen sobre el intervalo configurado
-        // Cota dura (subLifetimeMs - REPLAY_IDLE_MARGIN_MS): debe quedar por DEBAJO de la vida para que la demotion tras
+        // Cota dura (minDwellMs() - REPLAY_IDLE_MARGIN_MS): debe quedar por DEBAJO de la vida para que la demotion tras
         // silencio siga ocurriendo cuando las lineas expiran (no wedge en RIBBON).
         let lastReplayAt = 0;                // Date.now() del ultimo payload is_replay
         let replayIdleMs = REPLAY_IDLE_FLOOR_MS; // ventana de inactividad vigente
@@ -551,7 +600,7 @@
             if (box._cleanupTimer) clearTimeout(box._cleanupTimer);
             const bornAt = box._bornAt || Date.now();
             box._bornAt = bornAt;
-            const remaining = Math.max(0, subLifetimeMs - (Date.now() - bornAt));
+            const remaining = Math.max(0, (box._dwellMs ?? minDwellMs()) - (Date.now() - bornAt));
             armPerLineExpiry(box, remaining);
         }
 
@@ -571,11 +620,11 @@
                 // Sella el instante del ultimo replay con el MISMO reloj que usa el resto
                 // del codigo (el harness shimea Date.now()). La ventana de inactividad se
                 // deriva del espaciado de catch-up configurado: idle = max(piso, intervalo
-                // + margen), acotada por debajo de SUB_LIFETIME_MS para no wedgear.
+                // + margen), acotada por debajo de minDwellMs() para no wedgear.
                 lastReplayAt = Date.now();
                 const intervalMs = (Number(catchupIntervalSec) || 0) * 1000;
                 replayIdleMs = Math.min(
-                    subLifetimeMs - REPLAY_IDLE_MARGIN_MS,
+                    minDwellMs() - REPLAY_IDLE_MARGIN_MS,
                     Math.max(REPLAY_IDLE_FLOOR_MS, intervalMs + REPLAY_IDLE_MARGIN_MS)
                 );
             }
@@ -617,7 +666,7 @@
                 // espaciado en curso lastReplayAt es reciente, el latch NO se limpia, y la
                 // demotion no dispara entre dos payloads. Tras SILENCIO real (las lineas
                 // expiran > replayIdleMs despues del ultimo replay), el latch envejece y
-                // demote dispara — sin wedge, porque replayIdleMs < SUB_LIFETIME_MS.
+                // demote dispara — sin wedge, porque replayIdleMs < minDwellMs().
                 if (pendingQueue.length <= 1
                     && liveCount <= 1
                     && (Date.now() - lastReplayAt) > replayIdleMs) {
@@ -774,8 +823,13 @@
                     // Handle theme messages
                     if (data && data.type === 'theme' && data.tokens) {
                         applyTheme(data.tokens);
-                        subLifetimeMs = themeSeconds(data.tokens, '--sub-lifetime') ?? SUB_LIFETIME_MS;
+                        themeMinMs = themeSeconds(data.tokens, '--sub-lifetime');
                         boxExitMs = data.tokens['--sub-animation'] === 'none' ? 0 : (themeSeconds(data.tokens, '--sub-animation-duration') ?? 300);
+                        return;
+                    }
+                    // Display settings saved in the app; explicit URL params win.
+                    if (data && data.type === 'display') {
+                        applyDisplay(data);
                         return;
                     }
                     // Provisional text: a typed frame without `text`, never queued as a final.
@@ -1125,10 +1179,11 @@
             // en ambos paths (Track C). Lo unico que cambia es QUIEN posee el timer:
             // - stacked  -> timers per-linea (sub._hideTimer/_cleanupTimer), sin onSubtitleComplete.
             // - single   -> timers compartidos (hideTimeout/cleanupTimeout) + onSubtitleComplete.
+            sub._dwellMs = dwellMs(safeText);
             if (renderStacked) {
-                armPerLineExpiry(sub, subLifetimeMs);
+                armPerLineExpiry(sub, sub._dwellMs);
             } else {
-                hideTimeout = setTimeout(() => runExpiry(sub, safeStyle, false), subLifetimeMs);
+                hideTimeout = setTimeout(() => runExpiry(sub, safeStyle, false), sub._dwellMs);
             }
         }
 
@@ -1167,6 +1222,23 @@
             replayActive = false;
             lastReplayAt = 0;
             setRibbonActive(false);
+        }
+
+        function applyDisplay(d) {
+            if (!urlModeSet && VALID_DISPLAY_MODES.has(d.mode) && d.mode !== resolvedMode) {
+                resolvedMode = d.mode;
+                // Otro modo: pizarra limpia en SINGLE, sin cajas del modo anterior.
+                resetOverlayOnResume();
+            }
+            if (!urlLinesSet && d.ribbon_max_lines !== undefined) {
+                ribbonMaxLines = resolveRibbonMaxLines(d.ribbon_max_lines);
+            }
+            if (!urlOrderSet && VALID_RIBBON_ORDERS.has(d.ribbon_order)) {
+                setNewestBottom(d.ribbon_order === 'newest_bottom');
+            }
+            displayMinMs = secondsToMs(boundedNumber(d.min_duration_sec, ...READING_LIMITS.min));
+            displayMaxMs = secondsToMs(boundedNumber(d.max_duration_sec, ...READING_LIMITS.max));
+            displayCps = boundedNumber(d.reading_cps, ...READING_LIMITS.cps);
         }
 
         document.addEventListener('visibilitychange', () => {

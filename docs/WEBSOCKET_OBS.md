@@ -95,6 +95,7 @@ Messages are identified as follows. Use the `type` field when it is present. A s
 | `"type": "theme"` | Theme token update | [4.3](#43-theme) |
 | `"type": "speech_activity_start"` or `"speech_activity_end"` | Speech activity event (optional) | [4.4](#44-speech-activity-events) |
 | `"type": "subtitle_partial"` | Provisional subtitle (optional) | [4.6](#46-partial-subtitles) |
+| `"type": "display"` | Display settings (mode, ribbon lines, ribbon order) | [4.7](#47-display) |
 
 ### 4.1 `hello`
 
@@ -278,6 +279,31 @@ The frame has no `text` field, so a client that only reads `text` ignores it. Ru
 
 ---
 
+### 4.7 `display`
+
+A display message carries the subtitle display settings saved in the app, so an overlay follows them without a change to its URL.
+
+| Field | JSON type | Meaning |
+|---|---|---|
+| `type` | string | Always `"display"` |
+| `mode` | string | `"single"`, `"ribbon"` or `"adaptive"` (`subtitle_display_mode`) |
+| `ribbon_max_lines` | integer | Maximum lines in the ribbon, 1 to 8 (`subtitle_ribbon_max_lines`) |
+| `ribbon_order` | string | `"newest_top"` (default) or `"newest_bottom"` (`subtitle_ribbon_order`) |
+| `min_duration_sec` | number | Minimum time a subtitle stays on screen, 1 to 30 seconds (`subtitle_min_duration_sec`) |
+| `max_duration_sec` | number | Maximum time on screen, 2 to 60 seconds, never below the minimum (`subtitle_max_duration_sec`) |
+| `reading_cps` | integer | Reading speed in characters per second, 5 to 40 (`subtitle_reading_cps`) |
+
+```json
+{"type": "display", "mode": "ribbon", "ribbon_max_lines": 3, "ribbon_order": "newest_bottom", "min_duration_sec": 5.0, "max_duration_sec": 15.0, "reading_cps": 15}
+```
+
+Each subtitle stays on screen for `clamp(characters / reading_cps, min_duration_sec, max_duration_sec)` seconds, where `characters` is the length of the trimmed text. The time starts when the subtitle is shown, so the short word-by-word reveal counts inside it.
+
+- The desktop app and `liveaudio-cli` send it when the service starts; the desktop app sends it again when one of these settings changes.
+- The server keeps the last message and sends it to every new client after `theme` and before replayed subtitles (see [5.3](#53-late-join-replay)).
+- The bundled overlay lets the URL parameters `?mode=`, `?lines=`, `?order=` (`newest_top` or `newest_bottom`), `?min=` (seconds), `?max=` (seconds) and `?cps=` take precedence over this message, so one OBS source can be pinned to its own layout.
+- Older overlays that ignore these fields keep using the theme token `--sub-lifetime` as a fixed time on screen. A client that does not know this message type ignores it, like any message with a `type` it does not handle.
+
 ## 5. Subtitle delivery, backlog policy and replay
 
 ### 5.1 Backlog policy
@@ -310,12 +336,13 @@ The server keeps the last 256 subtitles it actually sent (`REPLAY_BUFFER_MAX`). 
 
 1. The server sends `hello`.
 2. If a theme has been set, it sends the latest `theme` message (see [4.3](#43-theme)).
-3. It selects buffered subtitles by the policy in effect:
+3. If display settings have been set, it sends the latest `display` message (see [4.7](#47-display)).
+4. It selects buffered subtitles by the policy in effect:
    - `auto`: subtitles whose `processed_at` is within the last `2 x subtitle_max_live_delay_sec` seconds (20 seconds with defaults);
    - `live_only`: within the last `subtitle_max_live_delay_sec` seconds;
    - `send_all`: everything in the buffer.
-4. It sends the selected subtitles in order, with `is_replay` set to `true` on every one, whatever its original value.
-5. Each replayed subtitle is spaced by the `catchup_interval_sec` of the one before it. The first is sent immediately.
+5. It sends the selected subtitles in order, with `is_replay` set to `true` on every one, whatever its original value.
+6. Each replayed subtitle is spaced by the `catchup_interval_sec` of the one before it. The first is sent immediately.
 6. Live subtitles produced during the burst are queued for the client and sent after the burst.
 
 ### 5.4 Interpreting `is_replay`

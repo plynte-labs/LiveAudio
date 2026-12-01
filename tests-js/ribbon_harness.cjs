@@ -11,8 +11,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const childProcess = require('node:child_process');
 
-function runScenario(name, customHtmlPath) {
+function runScenario(name, customHtmlPath, search) {
   const env = { ...process.env };
+  if (search) {
+    env.OVERLAY_SEARCH = search;
+  }
   if (customHtmlPath) {
     env.OVERLAY_HTML_PATH = customHtmlPath;
   }
@@ -81,6 +84,7 @@ if (require.main === module) {
       style: {
         _props: {},
         setProperty(k, v) { this._props[k] = v; },
+        removeProperty(k) { delete this._props[k]; },
       },
       appendChild(child) {
         child.parentNode = node;
@@ -149,6 +153,7 @@ if (require.main === module) {
 
   const containerEl = createElement('div');
   const documentElementEl = createElement('html');
+  documentElementEl.dataset = {};
 
   // ---- Document visibility + SUSPENDABLE rAF --------------------------------
   const rafPending = [];
@@ -201,7 +206,7 @@ if (require.main === module) {
 
   // ---- Install globals + execute the real overlay script --------------------
   global.document = documentShim;
-  global.window = { location: { search: process.argv[2] === 'partialRibbon' ? '?mode=ribbon' : '' } };
+  global.window = { location: { search: process.env.OVERLAY_SEARCH || (process.argv[2] === 'partialRibbon' ? '?mode=ribbon' : '') } };
   global.URLSearchParams = URLSearchParams;
   global.WebSocket = WebSocketShim;
   global.console = { log() {}, warn() {}, error() {} };
@@ -538,8 +543,91 @@ if (require.main === module) {
     return { withPartial, updated, afterFinal, clearedByEmpty, ribbon: ribbonActive() };
   }
 
+  const display = (mode, lines, order) => send({ type: 'display', mode, ribbon_max_lines: lines, ribbon_order: order });
+  const bottom = () => containerEl.classList.contains('ribbon-newest-bottom');
+
+  function displayMessage() {
+    display('ribbon', 2, 'newest_bottom');
+    send({ text: 'one', style: 'default' });
+    advance(500);
+    send({ text: 'two', style: 'default' });
+    advance(500);
+    send({ text: 'three', style: 'default' });
+    advance(500);
+    const stacked = { bottom: bottom(), ribbon: ribbonActive(), texts: liveTexts() };
+    display('ribbon', 2, 'newest_top');
+    const backOnTop = bottom();
+    display('single', 2, 'newest_top');
+    return { stacked, backOnTop, ribbonAfterSingle: ribbonActive(), liveAfterSingle: liveCount() };
+  }
+
+  function displayUrlOverride() {
+    display('ribbon', 2, 'newest_bottom');
+    send({ text: 'one', style: 'default' });
+    advance(500);
+    send({ text: 'two', style: 'default' });
+    advance(500);
+    return { bottom: bottom(), ribbon: ribbonActive(), texts: liveTexts() };
+  }
+
+  // Time (ms, 50 ms steps) a line stays on screen before its exit starts.
+  function dwellOf(text) {
+    advance(100); // clear the 80 ms render debounce so the first line is not delayed
+    send({ text, style: 'default' });
+    let t = 0;
+    while (t < 70000 && !containerEl.querySelectorAll('.sub-box').some((b) => b.classList.contains('hiding'))) {
+      advance(50);
+      t += 50;
+    }
+    advance(2000);
+    return t;
+  }
+  const reading = (min, max, cps) => ({ min_duration_sec: min, max_duration_sec: max, reading_cps: cps });
+  const displayWith = (mode, extra) => send({ type: 'display', mode, ribbon_max_lines: 3, ribbon_order: 'newest_top', ...extra });
+  const dwellSet = () => ({ short: dwellOf('a'.repeat(10)), mid: dwellOf('a'.repeat(150)), long: dwellOf('a'.repeat(600)) });
+
+  function dwellMode(mode) {
+    displayWith(mode, reading(5, 15, 15));
+    return dwellSet();
+  }
+  function dwellRibbon() { return dwellMode('ribbon'); }
+  function dwellSingle() { return dwellMode('single'); }
+  function dwellUrl() { return dwellMode('ribbon'); }
+  function dwellUpdate() {
+    displayWith('ribbon', reading(5, 15, 15));
+    const before = dwellOf('a'.repeat(10));
+    displayWith('ribbon', reading(3, 6, 10));
+    return { before, short: dwellOf('a'.repeat(10)), mid: dwellOf('a'.repeat(40)), long: dwellOf('a'.repeat(300)) };
+  }
+  function dwellClamp() {
+    displayWith('ribbon', reading(0.1, 999, 1000));
+    const low = { short: dwellOf('a'.repeat(10)), long: dwellOf('a'.repeat(600)) };
+    displayWith('ribbon', reading(20, 10, 15));
+    return { low, inverted: dwellOf('a'.repeat(10)) };
+  }
+  function dwellThemeFallback() {
+    send({ type: 'theme', tokens: { '--sub-lifetime': '8s' } });
+    const theme = dwellOf('a'.repeat(10));
+    displayWith('ribbon', reading(4, 15, 15));
+    return { theme, display: dwellOf('a'.repeat(10)) };
+  }
+  function dwellPartial() {
+    displayWith('ribbon', reading(5, 15, 15));
+    send({ type: 'subtitle_partial', utterance_id: 'u1', partial_text: 'x' });
+    return { final: dwellOf('a'.repeat(150)) };
+  }
+
   const which = process.argv[2];
   const dispatch = {
+    dwellRibbon,
+    dwellSingle,
+    dwellUrl,
+    dwellUpdate,
+    dwellClamp,
+    dwellThemeFallback,
+    dwellPartial,
+    displayMessage,
+    displayUrlOverride,
     partialSubtitle,
     partialRibbon,
     scenario1,

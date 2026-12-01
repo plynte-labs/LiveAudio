@@ -40,7 +40,7 @@ use liveaudio_core::backend::{
 use liveaudio_core::supervisor::ProcessSupervisor;
 use liveaudio_network::{
     candidate_ports, start_if_enabled, subtitle_from_worker_result, BacklogPolicy, NetworkServer,
-    PendingUtteranceTracker, SubtitleWireMessage, WsServer, WsServerConfig,
+    PendingUtteranceTracker, WsServer, WsServerConfig,
 };
 use liveaudio_vad::{
     cpu_runtime_library_path, initialize_onnx_runtime, SileroVad, VadConfig, VadEngine,
@@ -513,6 +513,14 @@ pub(crate) fn broadcast_subtitle_theme(ws: &WsServer, config: &LiveAudioConfig) 
     }
 }
 
+/// Sends the saved display settings (mode, ribbon, reading time) to the OBS server. They are
+/// stored there too, so clients that connect later receive them.
+pub(crate) fn broadcast_subtitle_display(ws: &WsServer, config: &LiveAudioConfig) {
+    if let Err(error) = ws.broadcast_display(&liveaudio_network::DisplayWireMessage::from_config(config)) {
+        tracing::warn!("Failed to broadcast subtitle display settings: {}", error);
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn save_allowed_ports(
     state: &AppState,
@@ -626,6 +634,17 @@ pub async fn get_profile_presets() -> Vec<ProfilePresetDto> {
 
 pub(crate) fn profile_presets() -> Vec<ProfilePresetDto> {
     vec![
+        ProfilePresetDto {
+            id: "parakeet_recommended".into(),
+            label: "Parakeet (Recomendado)".into(),
+            description: "Recomendado para la mayoría de PC: funciona en CPU sin CUDA, usa la GPU si la eliges y detecta ES/EN.".into(),
+            device: "cpu".into(),
+            model_size: "parakeet (Multilingüe ES/EN, CPU)".into(),
+            silence_timeout: 0.5,
+            subtitle_backlog_policy: "auto".into(),
+            subtitle_max_live_delay_sec: 10.0,
+            subtitle_catchup_interval_sec: 1.5,
+        },
         ProfilePresetDto {
             id: "fast".into(),
             label: "Rápido".into(),
@@ -825,6 +844,7 @@ pub(crate) async fn ensure_startup_websocket(
     let mut ws_guard = state.ws_server.lock().await;
     if let Some(ref existing) = *ws_guard {
         broadcast_subtitle_theme(existing, config);
+        broadcast_subtitle_display(existing, config);
         return Ok((existing.clone(), false));
     }
     let mut ws = WsServer::new(WsServerConfig {
@@ -850,6 +870,7 @@ pub(crate) async fn ensure_startup_websocket(
         }
     };
     broadcast_subtitle_theme(&ws, config);
+    broadcast_subtitle_display(&ws, config);
     state.active_port.store(effective_port, Ordering::SeqCst);
     tracing::info!("Servidor WebSocket iniciado en puerto {}", effective_port);
     *ws_guard = Some(ws.clone());
@@ -2953,59 +2974,6 @@ pub async fn export_diagnostics(
         timestamp: format!("{}", now),
         success: true,
     })
-}
-
-/// Wire message for a test cue, shaped like a live subtitle so OBS renders it normally.
-pub(crate) fn test_subtitle_wire_message(cue: &SubtitleCueDto) -> SubtitleWireMessage {
-    let now_sec = cue.timestamp_ms as f64 / 1000.0;
-    SubtitleWireMessage::new(
-        cue.id.to_string(),
-        cue.text.clone(),
-        cue.style.clone(),
-        now_sec,
-        now_sec,
-        0.0,
-        0.0,
-        0.0,
-        false,
-        0.0,
-    )
-}
-
-/// Send a mock/test subtitle cue to verify preview styling and WebSocket propagation.
-#[tauri::command]
-pub async fn send_test_subtitle(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    text: String,
-    style: Option<String>,
-) -> Result<SubtitleCueDto, String> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-
-    let active_style = if let Some(s) = style {
-        s
-    } else {
-        let guard = state.config.read().await;
-        guard.subtitle_style.clone()
-    };
-
-    let cue = SubtitleCueDto {
-        id: now_ms,
-        start: 0.0,
-        end: 3.0,
-        text,
-        style: active_style,
-        timestamp_ms: now_ms,
-    };
-
-    let _ = app.emit("subtitle_cue", &cue);
-    if let Some(ws) = state.ws_server.lock().await.as_ref() {
-        let _ = ws.broadcast_subtitle(&test_subtitle_wire_message(&cue));
-    }
-    Ok(cue)
 }
 
 /// Retrieve recent lines from the application log file.

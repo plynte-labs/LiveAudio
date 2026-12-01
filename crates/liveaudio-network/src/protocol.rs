@@ -136,6 +136,51 @@ impl ThemeWireMessage {
     }
 }
 
+/// Subtitle display settings (mode, ribbon, on-screen reading time) for the overlay.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DisplayWireMessage {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub mode: String,
+    pub ribbon_max_lines: u32,
+    pub ribbon_order: String,
+    pub min_duration_sec: f32,
+    pub max_duration_sec: f32,
+    pub reading_cps: u32,
+}
+
+impl DisplayWireMessage {
+    pub fn new(
+        mode: &str,
+        ribbon_max_lines: u32,
+        ribbon_order: &str,
+        min_duration_sec: f32,
+        max_duration_sec: f32,
+        reading_cps: u32,
+    ) -> Self {
+        Self {
+            message_type: "display".to_string(),
+            mode: mode.to_string(),
+            ribbon_max_lines,
+            ribbon_order: ribbon_order.to_string(),
+            min_duration_sec,
+            max_duration_sec,
+            reading_cps,
+        }
+    }
+
+    pub fn from_config(config: &liveaudio_core::config::LiveAudioConfig) -> Self {
+        Self::new(
+            &config.subtitle_display_mode,
+            config.subtitle_ribbon_max_lines,
+            &config.subtitle_ribbon_order,
+            config.subtitle_min_duration_sec,
+            config.subtitle_max_duration_sec,
+            config.subtitle_reading_cps,
+        )
+    }
+}
+
 /// Scrub `_telemetry` or internal diagnostic fields before wire serialization.
 pub fn scrub_wire_json(mut val: serde_json::Value) -> serde_json::Value {
     if let serde_json::Value::Object(ref mut map) = val {

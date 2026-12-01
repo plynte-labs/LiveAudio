@@ -73,37 +73,43 @@ pub(crate) async fn save_settings_form(
     Ok(saved)
 }
 
-/// The one place that pushes a subtitle theme to OBS. Every path that replaces the in-memory config
-/// (form save, style save, reset, external edit) calls it with the theme and style it replaced, so the overlay
-/// and late joiners never keep an older theme or style than the one the app holds.
+/// The one place that pushes subtitle theme, style and display settings to OBS. Every path that replaces the
+/// in-memory config (form save, style save, reset, external edit) calls it with the config it replaced, so the
+/// overlay and late joiners never keep older settings than the ones the app holds.
 pub(crate) async fn push_theme_if_changed(
     state: &AppState,
-    previous_theme: &std::collections::BTreeMap<String, String>,
-    previous_style: &str,
+    previous: &LiveAudioConfig,
     current: &LiveAudioConfig,
 ) {
-    if *previous_theme == current.subtitle_theme && previous_style == current.subtitle_style {
+    let theme_changed = previous.subtitle_theme != current.subtitle_theme
+        || previous.subtitle_style != current.subtitle_style;
+    let display_changed = previous.subtitle_display_mode != current.subtitle_display_mode
+        || previous.subtitle_ribbon_max_lines != current.subtitle_ribbon_max_lines
+        || previous.subtitle_ribbon_order != current.subtitle_ribbon_order
+        || previous.subtitle_min_duration_sec != current.subtitle_min_duration_sec
+        || previous.subtitle_max_duration_sec != current.subtitle_max_duration_sec
+        || previous.subtitle_reading_cps != current.subtitle_reading_cps;
+    if !theme_changed && !display_changed {
         return;
     }
     if let Some(ws) = state.ws_server.lock().await.as_ref() {
-        crate::commands::broadcast_subtitle_theme(ws, current);
+        if theme_changed {
+            crate::commands::broadcast_subtitle_theme(ws, current);
+        }
+        if display_changed {
+            crate::commands::broadcast_subtitle_display(ws, current);
+        }
     }
 }
 
-/// Replaces the in-memory config held under `guard` and pushes a changed theme or style to OBS.
+/// Replaces the in-memory config held under `guard` and pushes changed theme, style or display settings to OBS.
 pub(crate) async fn replace_runtime_config(
     state: &AppState,
     guard: &mut LiveAudioConfig,
     next: LiveAudioConfig,
 ) {
     let previous = std::mem::replace(guard, next);
-    push_theme_if_changed(
-        state,
-        &previous.subtitle_theme,
-        &previous.subtitle_style,
-        guard,
-    )
-    .await;
+    push_theme_if_changed(state, &previous, guard).await;
 }
 
 /// Saves only the subtitle style, theme and presets. The file on disk is the base, so general settings
@@ -181,10 +187,9 @@ pub(crate) async fn apply_external_config(
         }
     };
     let mut guard = state.config.write().await;
-    let previous_theme = guard.subtitle_theme.clone();
-    let previous_style = guard.subtitle_style.clone();
+    let previous = guard.clone();
     let change = adopt_disk_config(&mut guard, disk)?;
-    push_theme_if_changed(state, &previous_theme, &previous_style, &guard).await;
+    push_theme_if_changed(state, &previous, &guard).await;
     Some(change)
 }
 
@@ -607,6 +612,89 @@ mod tests {
             "a changed subtitle theme is sent to OBS"
         );
         NetworkServer::stop(&mut ws).await.expect("stop obs server");
+    }
+
+    #[tokio::test]
+    async fn changing_the_ribbon_order_pushes_the_display_settings_once() {
+        let home = TestHome::new("display-order");
+        let base = enabled();
+        liveaudio_core::config::save_to_path(&base, &home.dir.join("config.json")).unwrap();
+        let state = AppState::new(base.clone());
+        let mut ws = running_obs(&state).await;
+        let before = broadcasts(&ws);
+
+        let changed = LiveAudioConfig {
+            subtitle_ribbon_order: "newest_bottom".to_string(),
+            ..base.clone()
+        };
+        save_settings_form(&state, Some(base), changed.clone())
+            .await
+            .expect("form saved");
+        assert_eq!(broadcasts(&ws), before + 1, "the new order reaches OBS");
+
+        save_settings_form(&state, Some(changed.clone()), changed)
+            .await
+            .expect("form saved again");
+        assert_eq!(
+            broadcasts(&ws),
+            before + 1,
+            "unchanged display settings are not sent again"
+        );
+        liveaudio_network::NetworkServer::stop(&mut ws)
+            .await
+            .expect("stop obs server");
+    }
+
+    #[tokio::test]
+    async fn changing_the_reading_speed_pushes_the_display_settings() {
+        let home = TestHome::new("display-reading");
+        let base = enabled();
+        liveaudio_core::config::save_to_path(&base, &home.dir.join("config.json")).unwrap();
+        let state = AppState::new(base.clone());
+        let mut ws = running_obs(&state).await;
+        let before = broadcasts(&ws);
+
+        for changed in [
+            LiveAudioConfig { subtitle_reading_cps: 25, ..base.clone() },
+            LiveAudioConfig { subtitle_min_duration_sec: 3.0, ..base.clone() },
+            LiveAudioConfig { subtitle_max_duration_sec: 30.0, ..base.clone() },
+        ] {
+            save_settings_form(&state, Some(base.clone()), changed)
+                .await
+                .expect("form saved");
+        }
+        assert_eq!(broadcasts(&ws), before + 3, "each reading-speed change reaches OBS");
+        liveaudio_network::NetworkServer::stop(&mut ws)
+            .await
+            .expect("stop obs server");
+    }
+
+    #[tokio::test]
+    async fn external_display_change_is_pushed_to_the_running_obs_server() {
+        let home = TestHome::new("watch-display");
+        let base = enabled();
+        let path = home.dir.join("config.json");
+        liveaudio_core::config::save_to_path(
+            &LiveAudioConfig {
+                subtitle_display_mode: "ribbon".to_string(),
+                subtitle_ribbon_max_lines: 5,
+                ..base.clone()
+            },
+            &path,
+        )
+        .unwrap();
+        let state = AppState::new(base);
+        let mut ws = running_obs(&state).await;
+        let before = broadcasts(&ws);
+
+        apply_external_config(&state, &path)
+            .await
+            .expect("external change");
+
+        assert_eq!(broadcasts(&ws), before + 1, "changed display settings reach OBS");
+        liveaudio_network::NetworkServer::stop(&mut ws)
+            .await
+            .expect("stop obs server");
     }
 
     #[tokio::test]

@@ -83,6 +83,10 @@ Run `get_config_schema` for the authoritative list matching your active switches
 ### Style Settings (Group A, Low Risk — enabled by `mcp_style_enabled`)
 - `subtitle_style`: Built-in subtitle preset style (`default`, `karaoke`, `neon`, `minimal`, `bold`, `rgb`, `typewriter`).
 - `subtitle_display_mode`: Display mode (`single`, `ribbon`, `adaptive`).
+- `subtitle_ribbon_order`: Ribbon stacking direction (`newest_top` (default), `newest_bottom`).
+- `subtitle_reading_cps`: Reading speed in characters per second, 5 to 40 (default 15). Each subtitle stays on screen for `characters / reading_cps` seconds, within the minimum and maximum below.
+- `subtitle_min_duration_sec`: Minimum time on screen per subtitle, 1.0 to 30.0 seconds (default 5.0).
+- `subtitle_max_duration_sec`: Maximum time on screen per subtitle, 2.0 to 60.0 seconds (default 15.0). Never lower than the minimum.
 - `subtitle_theme`: Object of CSS tokens for the OBS subtitle overlay (for example `"--sub-color": "#ffcc00"`). Invalid token values are dropped and numeric sizes are clamped.
 - `subtitle_presets`: Up to 20 named style presets (names up to 40 characters).
 

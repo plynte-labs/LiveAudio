@@ -10,7 +10,7 @@
 use super::{
     acquire_lock, config_file_path, load_from_path, release_lock, save_to_path, subtitle_theme,
     LiveAudioConfig, VALID_ASR_BACKENDS, VALID_BACKLOG_POLICIES, VALID_DEVICES, VALID_DIAGNOSTICS_LEVELS, VALID_MODELS,
-    VALID_SUBTITLE_DISPLAY_MODES, VALID_SUBTITLE_STYLES, VALID_TRANSCRIPTION_PURPOSES,
+    VALID_SUBTITLE_DISPLAY_MODES, VALID_SUBTITLE_RIBBON_ORDERS, VALID_SUBTITLE_STYLES, VALID_TRANSCRIPTION_PURPOSES,
 };
 use serde_json::{Map, Value};
 use std::io;
@@ -29,6 +29,10 @@ pub const MCP_PATCHABLE_KEYS: &[&str] = &[
     "subtitle_style",
     "subtitle_display_mode",
     "subtitle_ribbon_max_lines",
+    "subtitle_ribbon_order",
+    "subtitle_min_duration_sec",
+    "subtitle_max_duration_sec",
+    "subtitle_reading_cps",
     "subtitle_backlog_policy",
     "subtitle_max_live_delay_sec",
     "subtitle_catchup_interval_sec",
@@ -65,6 +69,10 @@ pub const MCP_STYLE_KEYS: &[&str] = &[
     "subtitle_presets",
     "subtitle_style",
     "subtitle_display_mode",
+    "subtitle_ribbon_order",
+    "subtitle_min_duration_sec",
+    "subtitle_max_duration_sec",
+    "subtitle_reading_cps",
 ];
 
 /// Returns `true` if the key belongs to the style group (Group A).
@@ -214,6 +222,7 @@ fn enum_values(key: &str) -> Option<&'static [&'static str]> {
         "model_size" => VALID_MODELS,
         "subtitle_style" => VALID_SUBTITLE_STYLES,
         "subtitle_display_mode" => VALID_SUBTITLE_DISPLAY_MODES,
+        "subtitle_ribbon_order" => VALID_SUBTITLE_RIBBON_ORDERS,
         "subtitle_backlog_policy" => VALID_BACKLOG_POLICIES,
         "transcription_purpose" => VALID_TRANSCRIPTION_PURPOSES,
         "diagnostics_level" => VALID_DIAGNOSTICS_LEVELS,
@@ -248,6 +257,9 @@ fn numeric_bounds(key: &str) -> Option<(f64, f64)> {
             std::thread::available_parallelism().map_or(4, |n| n.get()) as f64,
         ),
         "subtitle_ribbon_max_lines" => (1.0, 8.0),
+        "subtitle_min_duration_sec" => (1.0, 30.0),
+        "subtitle_max_duration_sec" => (2.0, 60.0),
+        "subtitle_reading_cps" => (5.0, 40.0),
         "subtitle_max_live_delay_sec" => (1.0, 120.0),
         "subtitle_catchup_interval_sec" => (0.0, 10.0),
         "silence_timeout" => (0.3, 2.0),
@@ -711,6 +723,41 @@ mod tests {
             assert!(matches!(wrong_type, Err(PatchError::InvalidValue { .. })));
             assert!(matches!(bad_enum, Err(PatchError::InvalidValue { .. })));
             assert_eq!(std::fs::read(dir.join("config.json")).unwrap(), before);
+        });
+    }
+
+    #[test]
+    fn ribbon_order_is_patchable_and_validated() {
+        with_home("ribbon-order", |dir| {
+            write_config(dir, &enabled_config());
+            let bad = apply_patch(&patch(&[("subtitle_ribbon_order", Value::from("sideways"))]));
+            assert!(matches!(bad, Err(PatchError::InvalidValue { .. })));
+
+            apply_patch(&patch(&[("subtitle_ribbon_order", Value::from("newest_bottom"))])).unwrap();
+            assert_eq!(
+                load_from_path(&dir.join("config.json"))
+                    .unwrap()
+                    .subtitle_ribbon_order,
+                "newest_bottom"
+            );
+        });
+    }
+
+    #[test]
+    fn reading_speed_keys_are_patchable_and_clamped() {
+        with_home("reading-speed", |dir| {
+            write_config(dir, &enabled_config());
+            apply_patch(&patch(&[
+                ("subtitle_reading_cps", Value::from(20)),
+                ("subtitle_min_duration_sec", Value::from(3.0)),
+                ("subtitle_max_duration_sec", Value::from(100.0)),
+            ]))
+            .unwrap();
+            let cfg = load_from_path(&dir.join("config.json")).unwrap();
+            assert_eq!(
+                (cfg.subtitle_reading_cps, cfg.subtitle_min_duration_sec, cfg.subtitle_max_duration_sec),
+                (20, 3.0, 60.0)
+            );
         });
     }
 
