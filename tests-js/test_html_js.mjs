@@ -31,10 +31,6 @@ describe('RGB Per-Word Color Animation', () => {
     assert.ok(minLuminance >= 40, `RGB minimum luminance ${minLuminance}% must be at least 40%`);
   });
 
-  it('provides rgbFadeIn animation for entry', () => {
-    const hasRgbFadeIn = htmlContent.includes('rgbFadeIn');
-    assert.ok(hasRgbFadeIn, 'RGB style should define rgbFadeIn animation');
-  });
 });
 
 describe('Typewriter Sequential Reveal Animation', () => {
@@ -150,12 +146,6 @@ describe('Animation Duration Sync', () => {
 });
 
 describe('Reveal Budget Cap', () => {
-  it('defines REVEAL_BUDGET_MS exactly once as a named constant', () => {
-    const defs = [...htmlContent.matchAll(/const\s+REVEAL_BUDGET_MS\s*=\s*(\d+)\s*;/g)];
-    assert.equal(defs.length, 1, 'REVEAL_BUDGET_MS must be defined exactly once as a named constant');
-    assert.equal(defs[0][1], '400', 'REVEAL_BUDGET_MS must default to 400 (OD-4)');
-  });
-
   it('clamps base delays for karaoke (25ms), rgb (50ms), and typewriter (40ms)', () => {
     for (const base of ['25', '50', '40']) {
       const pattern = new RegExp(`Math\\.min\\(\\s*${base}\\s*,\\s*REVEAL_BUDGET_MS\\s*\\/`);
@@ -448,33 +438,14 @@ describe('Box animation and time on screen', () => {
   });
 
   it('per-line and single expiry use the configured time on screen and exit duration', () => {
-    assert.match(htmlContent, /subLifetimeMs = themeSeconds\(data\.tokens, '--sub-lifetime'\) \?\? SUB_LIFETIME_MS/);
-    assert.match(htmlContent, /armPerLineExpiry\(sub, subLifetimeMs\)/);
-    assert.match(htmlContent, /runExpiry\(sub, safeStyle, false\), subLifetimeMs\)/);
+    assert.match(htmlContent, /themeMinMs = themeSeconds\(data\.tokens, '--sub-lifetime'\)/);
+    assert.match(htmlContent, /armPerLineExpiry\(sub, sub\._dwellMs\)/);
+    assert.match(htmlContent, /runExpiry\(sub, safeStyle, false\), sub\._dwellMs\)/);
     assert.match(htmlContent, /setTimeout\(cleanupCb, exitCleanupMs\(\)\)/);
   });
 });
 
 describe('Whitespace Collapsing, Word Span Splitting, and URL Style Override', () => {
-  it('collapses consecutive whitespace using /\\s+/g in safeText normalization', () => {
-    assert.match(
-      htmlContent,
-      /safeText\s*=\s*String\(text\s*\|\|\s*''\)\.replace\(\s*\/\\s\+\/g\s*,\s*' '\s*\)/,
-      'safeText must collapse consecutive whitespace with /\\s+/g'
-    );
-  });
-
-  it('filters empty strings with .filter(Boolean) in karaoke, rgb, and typewriter', () => {
-    for (const style of ['karaoke', 'rgb', 'typewriter']) {
-      const pattern = new RegExp(`safeStyle\\s*===\\s*'${style}'[\\s\\S]*?const words = safeText\\.split\\(' '\\)\\.filter\\(Boolean\\);`);
-      assert.match(
-        htmlContent,
-        pattern,
-        `${style} style must split words using .split(' ').filter(Boolean)`
-      );
-    }
-  });
-
   it('produces zero empty .word spans when text has consecutive whitespace or leading/trailing spaces', () => {
     const rawAsrText = '   Hello    multispace   ASR   words   stream   ';
     const safeText = String(rawAsrText || '').replace(/\s+/g, ' ').trim().slice(0, 600);

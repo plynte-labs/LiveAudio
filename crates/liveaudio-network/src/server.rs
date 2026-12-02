@@ -24,7 +24,7 @@ use liveaudio_core::TranscriptionCue;
 
 use crate::error::NetworkError;
 use crate::health::{HealthFileWriter, NetworkHealthReport, NetworkMetrics};
-use crate::protocol::{HelloMessage, SubtitleWireMessage, ThemeWireMessage, WsPortWireEvent};
+use crate::protocol::{DisplayWireMessage, HelloMessage, SubtitleWireMessage, ThemeWireMessage, WsPortWireEvent};
 use crate::replay::{
     BacklogPolicy, RetryBuffer, WireReplayBuffer, HIGH_WATER_MARK_BYTES, MAX_RETRY_BUFFER,
     REPLAY_BUFFER_MAX,
@@ -170,6 +170,8 @@ struct WsServerInner {
     clients: RwLock<HashMap<u64, mpsc::Sender<String>>>,
     /// Last theme frame (serialized) sent to every new client after its hello.
     theme: Mutex<Option<String>>,
+    /// Last display-settings frame, sent right after the theme to every new client.
+    display: Mutex<Option<String>>,
     replay_buffer: Mutex<WireReplayBuffer>,
     pending_replay: Mutex<WireReplayBuffer>,
     replay_notify: Notify,
@@ -213,6 +215,7 @@ impl WsServer {
             bound_port: RwLock::new(None),
             clients: RwLock::new(HashMap::new()),
             theme: Mutex::new(None),
+            display: Mutex::new(None),
             replay_buffer: Mutex::new(WireReplayBuffer::new(replay_cap)),
             pending_replay: Mutex::new(WireReplayBuffer::new(replay_cap)),
             replay_notify: Notify::new(),
@@ -345,6 +348,25 @@ impl WsServer {
             *self
                 .inner
                 .theme
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(json.clone());
+        }
+        self.broadcast_raw(&json)
+    }
+
+    /// Store and broadcast the subtitle display settings; late joiners get the stored frame
+    /// right after the theme.
+    pub fn broadcast_display(&self, display: &DisplayWireMessage) -> Result<(), NetworkError> {
+        let json = serde_json::to_string(display)?;
+        {
+            let _clients = self
+                .inner
+                .clients
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *self
+                .inner
+                .display
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(json.clone());
         }
@@ -931,7 +953,7 @@ async fn handle_connection(
     }
 
     // 5. Late-joining client replay burst
-    let (replayed_cues, mut rx, theme) = {
+    let (replayed_cues, mut rx, theme, display) = {
         let _delivery = inner.replay_delivery_lock.lock().await;
         let replay = inner
             .replay_buffer
@@ -949,15 +971,26 @@ async fn handle_connection(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let display = inner
+            .display
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         clients.insert(client_id, tx);
         drop(clients);
-        (cues, rx, theme)
+        (cues, rx, theme, display)
     };
 
     // The theme goes before any replayed cue; live frames queue in `rx` behind it.
     if let Some(theme_json) = theme {
         if let Err(e) = ws_sink.send(Message::text(theme_json)).await {
             tracing::warn!("[WebSocket] Error enviando theme inicial: {}", e);
+        }
+    }
+
+    if let Some(display_json) = display {
+        if let Err(e) = ws_sink.send(Message::text(display_json)).await {
+            tracing::warn!("[WebSocket] Error enviando display inicial: {}", e);
         }
     }
 

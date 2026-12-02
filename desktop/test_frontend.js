@@ -53,15 +53,50 @@ function findElement(node, predicate) {
   return null;
 }
 
-// Loads the real src/app.js in a vm-like scope (no DOM, no Tauri). Its three imports are bound to the
-// real modules; the DOM, IPC, timers and storage are stubs. Timers are queued and run on demand, and a
+// All frontend source: the orchestrator plus every ES module under src/modules. Source-text guards read this
+// so they follow a function to whichever module owns it.
+function appSourceFiles() {
+  const modulesDir = path.join(__dirname, 'src', 'modules');
+  const modules = fs.readdirSync(modulesDir).filter((file) => file.endsWith('.js')).sort().map((file) => `modules/${file}`);
+  return ['app.js', ...modules];
+}
+
+function readModuleSource(name) {
+  return fs.readFileSync(path.join(__dirname, 'src', name.includes('.') ? name : `modules/${name}.js`), 'utf8');
+}
+
+function readAppSources() {
+  return appSourceFiles().map((file) => fs.readFileSync(path.join(__dirname, 'src', file), 'utf8')).join('\n');
+}
+
+// Evaluates one src/ ES module (and, through its imports, the modules it uses) in a function scope that
+// receives the harness globals. Relative imports resolve against src/; the pure modules are the real ones.
+// Exports are exposed as live getters; `extra` replaces that return inside the entry module (test hooks).
+function loadSourceModule(relPath, registry, scope, extra = '') {
+  if (registry.has(relPath)) return registry.get(relPath);
+  const exported = [];
+  const source = fs.readFileSync(path.join(__dirname, 'src', relPath), 'utf8')
+    .replace(/^import \{([^}]*)\} from '([^']+)';$/gm, (_, names, specifier) => {
+      const target = path.posix.normalize(path.posix.join(path.posix.dirname(relPath), specifier));
+      return `const {${names.replace(/\bas\b/g, ':')}} = __require(${JSON.stringify(target)});`;
+    })
+    .replace(/^export (async function|function|const|class) (\w+)/gm, (_, kind, name) => { exported.push(name); return `${kind} ${name}`; });
+  const exportsObject = `\n;return {${exported.map((name) => `get ${name}() { return ${name}; }`).join(', ')}};`;
+  const names = Object.keys(scope).filter((name) => name !== 'realModules');
+  const factory = new Function('__require', ...names, source + (extra || exportsObject));
+  const result = factory((target) => scope.realModules[target] ?? loadSourceModule(target, registry, scope), ...names.map((name) => scope[name]));
+  registry.set(relPath, result);
+  return result;
+}
+
+// Loads the real src/app.js and its ES modules in a vm-like scope (no DOM, no Tauri). The pure modules are the
+// real ones; the DOM, IPC, timers and storage are stubs. Timers are queued and run on demand, and a
 // fake backend mirrors the Rust commands the Style tab uses (style saves keep the other fields).
 async function loadAppHarness(initialConfig, options = {}) {
-  const appSource = fs.readFileSync(path.join(__dirname, 'src', 'app.js'), 'utf8');
-  const modules = {
-    './runtime-settings.js': await import('./src/runtime-settings.js'),
-    './i18n.js': await import('./src/i18n.js'),
-    './subtitle-style.js': await import('./src/subtitle-style.js'),
+  const realModules = {
+    'runtime-settings.js': await import('./src/runtime-settings.js'),
+    'i18n.js': await import('./src/i18n.js'),
+    'subtitle-style.js': await import('./src/subtitle-style.js'),
   };
   if (typeof globalThis.localStorage === 'undefined') {
     const memory = new Map();
@@ -133,6 +168,7 @@ async function loadAppHarness(initialConfig, options = {}) {
     switch (cmd) {
       case 'get_config': return structuredClone(backend.config);
       case 'save_subtitle_style': {
+        if (backend.failStyleSaves > 0) { backend.failStyleSaves -= 1; throw new Error('disk full'); }
         backend.config = {
           ...backend.config,
           subtitle_theme: structuredClone(args.theme),
@@ -140,12 +176,11 @@ async function loadAppHarness(initialConfig, options = {}) {
           subtitle_style: args.subtitleStyle ?? backend.config.subtitle_style,
         };
         const reply = structuredClone(backend.config);
-        if (backend.failStyleSaves > 0) { backend.failStyleSaves -= 1; throw new Error('disk full'); }
         if (backend.holdStyleSaves) await (backend.gate ??= new Promise((resolve) => { backend.resolveGate = resolve; }));
         return reply;
       }
       case 'save_config': {
-        backend.config = { ...structuredClone(args.config), subtitle_style: backend.config.subtitle_style, subtitle_theme: backend.config.subtitle_theme, subtitle_presets: backend.config.subtitle_presets };
+        backend.config = { ...structuredClone(args.config), subtitle_style: backend.config.subtitle_style, subtitle_theme: backend.config.subtitle_theme, subtitle_presets: backend.config.subtitle_presets, ...backend.normalizeSave };
         return structuredClone(backend.config);
       }
       case 'reset_config_defaults': backend.config = structuredClone(defaults); return structuredClone(defaults);
@@ -163,10 +198,12 @@ async function loadAppHarness(initialConfig, options = {}) {
         return gpu;
       }
       case 'install_nvidia_runtime':
+        if (backend.holdInstall) await new Promise((resolve) => { backend.releaseInstall = resolve; });
         if (backend.installError) throw new Error(backend.installError);
         if (backend.gpuStatus) backend.gpuStatus = { ...backend.gpuStatus, nvidia_runtime: { installed: true, missing: [] } };
         return null;
-      case 'get_obs_overlay_info': return { url: '', connected: false };
+      case 'get_obs_overlay_info': return { url: backend.obsUrl ?? '', connected: false };
+      case 'take_startup_warning': return backend.startupWarning ?? null;
       case 'get_usage_stats': return structuredClone(backend.usageStats ?? { audio_seconds: 0, subtitles: 0, sessions: 0, first_used: 0 });
       case 'get_support_environment': return 'LiveAudio 1.6.0 / OS: windows x86_64';
       case 'get_audio_devices': return structuredClone(backend.audioDevices ?? []);
@@ -181,34 +218,36 @@ async function loadAppHarness(initialConfig, options = {}) {
     }
   };
   const listen = async (name, callback) => { (handlers.get(name) ?? handlers.set(name, []).get(name)).push(callback); };
-  const window = { __TAURI__: { core: { invoke }, event: { listen } }, matchMedia: () => ({ matches: Boolean(backend.reducedMotion) }), addEventListener() {}, innerWidth: 1200, innerHeight: 800 };
+  // The window handle records the close handler the app registers and counts graceful closes.
+  const appWindow = { onCloseRequested(callback) { backend.closeHandler = callback; }, close: async () => { backend.closeCount = (backend.closeCount ?? 0) + 1; } };
+  const window = { __TAURI__: { core: { invoke }, event: { listen }, window: { getCurrentWindow: () => appWindow } }, matchMedia: () => ({ matches: Boolean(backend.reducedMotion) }), addEventListener() {}, innerWidth: 1200, innerHeight: 800 };
   const setTimer = (fn, ms = 0) => { const id = ++timerSeq; timers.push({ id, fn, ms }); return id; };
   const clearTimer = (id) => { const index = timers.findIndex((timer) => timer.id === id); if (index >= 0) timers.splice(index, 1); };
   const settle = async () => { for (let round = 0; round < 30; round++) await new Promise((resolve) => setImmediate(resolve)); };
   const runTimers = async () => { while (timers.length) { timers.shift().fn(); await settle(); } };
   class Option { constructor(text, value) { this.text = text; this.value = value; } }
 
-  // The module's own `import` lines become bindings to the real modules; the hooks at the end expose state.
-  const body = appSource.replace(/^import \{([^}]*)\} from '([^']+)';$/gm,
-    (_, names, specifier) => `const {${names}} = __modules[${JSON.stringify(specifier)}];`);
+  // Each module's `import` lines become bindings to the others; the hooks at the end of app.js expose state.
   const hooks = `\n;return {
     get currentConfig() { return currentConfig; },
     get savedConfig() { return savedConfig; },
     get showConfirmModal() { return showConfirmModal; },
-    get styleDirty() { return styleDirty; },
-    styleChangesUnsaved() { return styleChangesUnsaved(); },
-    confirmLeaveStyleTab() { return confirmLeaveStyleTab(); },
-    advancedChangesUnsaved() { return advancedChangesUnsaved(); },
-    confirmLeaveAdvancedTab() { return confirmLeaveAdvancedTab(); },
+    get styleDirty() { return style.styleChangesUnsaved(); },
+    styleChangesUnsaved() { return style.styleChangesUnsaved(); },
+    tabChangesUnsaved(id) { return tabChangesUnsaved(id); },
+    confirmLeaveTab(id) { return confirmLeaveTab(id); },
     setActiveTab(id) { return setActiveTab(id); },
     collectFormData() { return collectFormData(); },
+    addPhraseToBlacklist(text) { return addPhraseToBlacklist(text, null); },
+    addTermToInitialPrompt(text) { return addTermToInitialPrompt(text); },
     isFormDirty() { return JSON.stringify(collectFormData()) !== JSON.stringify(savedConfig); },
     formDiffKeys() { const now = collectFormData(); return Object.keys({ ...now, ...savedConfig }).filter((key) => JSON.stringify(now[key]) !== JSON.stringify(savedConfig[key])).map((key) => key + "=" + JSON.stringify(now[key]) + " vs " + JSON.stringify(savedConfig[key])); },
   };`;
-  const factory = new Function('__modules', 'window', 'document', 'navigator', 'setTimeout', 'clearTimeout',
-    'setInterval', 'Option', 'alert', 'confirm', body + hooks);
-  const app = factory(modules, window, document, { userAgent: 'Win32', language: 'es-ES' }, setTimer, clearTimer,
-    () => 0, Option, () => {}, () => true);
+  const scope = {
+    realModules, window, document, navigator: { userAgent: 'Win32', language: 'es-ES' }, setTimeout: setTimer, clearTimeout: clearTimer,
+    setInterval: () => 0, Option, alert: () => {}, confirm: () => true,
+  };
+  const app = loadSourceModule('app.js', new Map(), scope, hooks);
   await settle();
   return {
     app,
@@ -219,6 +258,7 @@ async function loadAppHarness(initialConfig, options = {}) {
     runTimers,
     async emit(name, payload) { for (const callback of handlers.get(name) ?? []) callback({ payload }); await settle(); },
     styleSaves: () => backend.calls.filter((call) => call.cmd === 'save_subtitle_style'),
+    async pressSave() { elementFor('btn-save-config').click(); await settle(); },
     async confirmModal() { elementFor('modal-btn-confirm').click(); await settle(); },
     cancelModal() { elementFor('modal-btn-cancel').click(); },
   };
@@ -247,7 +287,7 @@ async function runTests() {
   // Verify status pills
   assert(htmlContent.includes('id="pill-vad"'), 'VAD pill element exists');
   assert(htmlContent.includes('id="pill-ws"'), 'WebSocket port pill element exists');
-  assert(htmlContent.includes('id="pill-hw"'), 'Hardware / model pill element exists');
+  assert(htmlContent.includes('id="status-model"') && htmlContent.includes('id="status-device"'), 'Model and device rows exist in the Details menu');
 
   // Verify controls
   assert(htmlContent.includes('id="btn-toggle-service"'), 'Master Start/Stop toggle button exists');
@@ -284,7 +324,7 @@ async function runTests() {
   assert(htmlContent.includes('id="badge-prompt-lang"'), 'Prompt active language indicator badge exists');
   assert(htmlContent.includes('id="btn-open-session-folder"') && htmlContent.includes('id="session-path"'), 'Subtitles & session folder button and path exist in UI');
   assert(htmlContent.includes('id="slider-max-chunk"') && htmlContent.includes('max="30.0"'), 'Max chunk duration slider caps at the 30.0s worker window');
-  assert(htmlContent.includes('v1.6.5'), 'Version 1.6.5 badge rendered in index.html');
+  assert(htmlContent.includes('v1.6.6'), 'Version 1.6.6 badge rendered in index.html');
   const authorLink = htmlContent.match(/<a\b[^>]*id="author-profile-link"[^>]*>([\s\S]*?)<\/a>/i);
   assert(authorLink && authorLink[0].includes('data-i18n-aria-label="author_credit_accessible"') && authorLink[1] === 'FranGuh',
     'Author credit is a localized-aria anchor in the About footer');
@@ -329,10 +369,13 @@ async function runTests() {
   // 3. Verify app.js logic
   const jsPath = path.join(__dirname, 'src', 'app.js');
   assert(fs.existsSync(jsPath), 'app.js exists');
-  const jsContent = fs.readFileSync(jsPath, 'utf8');
+  const jsContent = readAppSources();
+  // Security and contract guards read the module that owns the code.
+  const appOnlySource = readModuleSource('app.js');
+  const loggerSource = readModuleSource('logger');
+  const modalsSource = readModuleSource('modals');
+  const ipcSource = readModuleSource('ipc');
 
-  assert(jsContent.includes('window.__TAURI__.core.invoke'), 'Tauri core invoke call handled');
-  assert(jsContent.includes('window.__TAURI__.event.listen'), 'Tauri event listener handled');
   // Tauri 2 maps command arguments from camelCase in JS to snake_case in Rust;
   // a snake_case key is silently ignored by the backend.
   const snakeInvokeKeys = [...jsContent.matchAll(/invoke\('\w+',\s*\{([^}]*)\}/g)]
@@ -340,18 +383,13 @@ async function runTests() {
     .filter((key) => key.includes('_'));
   assert(snakeInvokeKeys.length === 0,
     `invoke arguments use camelCase keys (found: ${snakeInvokeKeys.join(', ') || 'none'})`);
-  assert(jsContent.includes("invoke('get_recent_logs', { maxLines: 40 })"),
+  assert(loggerSource.includes("invoke('get_recent_logs', { maxLines: 40 })"),
     'get_recent_logs passes maxLines in camelCase');
-  assert(jsContent.includes('get_config'), 'get_config command invoked');
-  assert(jsContent.includes('save_config'), 'save_config command invoked');
-  assert(jsContent.includes('get_audio_devices'), 'get_audio_devices command invoked');
-  assert(jsContent.includes('get_profile_presets'), 'profile presets loaded from Rust');
-  assert(jsContent.includes('open_session_folder'), 'session folder action uses backend IPC');
-  assert(/elements\.authorProfileLink\.addEventListener\('click',[\s\S]*?if\s*\(!isTauri\)[\s\S]*?event\.preventDefault\(\)[\s\S]*?invoke\('open_author_profile'\)/.test(jsContent),
+  assert(/elements\.authorProfileLink\.addEventListener\('click',[\s\S]*?if\s*\(!isTauri\)[\s\S]*?event\.preventDefault\(\)[\s\S]*?invoke\('open_author_profile'\)/.test(appOnlySource),
     'Tauri author-link clicks use the fixed native browser command');
-  assert(!/invoke\('open_author_profile',\s*\{/.test(jsContent),
+  assert(!/invoke\('open_author_profile',\s*\{/.test(appOnlySource),
     'Author profile URL is not supplied by frontend input');
-  assert(jsContent.includes("t('toast_author_profile_open_failed')"),
+  assert(appOnlySource.includes("t('toast_author_profile_open_failed')"),
     'External-link failures use localized feedback');
   const nativeCommands = fs.readFileSync(path.join(__dirname, 'src-tauri', 'src', 'commands.rs'), 'utf8');
   const nativeLib = fs.readFileSync(path.join(__dirname, 'src-tauri', 'src', 'lib.rs'), 'utf8');
@@ -366,27 +404,9 @@ async function runTests() {
   assert(i18nContent.includes('author_credit_accessible:')
     && i18nContent.includes('toast_author_profile_open_failed:'),
   'Author link has localized accessible context and failure feedback');
-  assert(jsContent.includes('get_service_status'), 'get_service_status command invoked');
-  assert(jsContent.includes('start_service'), 'start_service command invoked');
-  assert(jsContent.includes('stop_service'), 'stop_service command invoked');
-  assert(jsContent.includes('get_obs_overlay_info'), 'get_obs_overlay_info command invoked');
-  assert(jsContent.includes('export_diagnostics'), 'export_diagnostics command invoked');
-  assert(jsContent.includes('send_test_subtitle'), 'send_test_subtitle command invoked');
-  assert(jsContent.includes('persistAndApplyRuntimeConfig') && jsContent.includes('window.confirm'),
-    'saving active runtime changes asks for restart confirmation');
-  assert(jsContent.includes('checkRnnoiseEnabled.checked = Boolean(config.rnnoise_enabled)')
-    && jsContent.includes('checkAcousticEventsEnabled.checked = Boolean(config.acoustic_events_enabled)')
-    && jsContent.includes('cfg.rnnoise_enabled = elements.checkRnnoiseEnabled.checked')
-    && jsContent.includes('cfg.acoustic_events_enabled = elements.checkAcousticEventsEnabled.checked'),
-    'optional audio settings round-trip through the desktop draft and saved config');
   assert(/<label class="switch-label">\s*<span class="switch-track"><input type="checkbox" id="check-context-prompt-enabled"/.test(htmlContent)
-    && /<label class="switch-label">\s*<span class="switch-track"><input type="checkbox" id="check-blacklist-enabled"/.test(htmlContent)
-    && jsContent.includes('checkContextPromptEnabled.checked = config.context_prompt_enabled !== false')
-    && jsContent.includes('checkBlacklistEnabled.checked = config.blacklist_enabled !== false')
-    && jsContent.includes('cfg.context_prompt_enabled = elements.checkContextPromptEnabled.checked')
-    && jsContent.includes('cfg.blacklist_enabled = elements.checkBlacklistEnabled.checked')
-    && jsContent.includes("'check-context-prompt-enabled'") && jsContent.includes("'check-blacklist-enabled'"),
-    'the context prompt and blacklist switches round-trip through the form, save and dirty-state flow');
+    && /<label class="switch-label">\s*<span class="switch-track"><input type="checkbox" id="check-blacklist-enabled"/.test(htmlContent),
+    'the context prompt and blacklist switches are accessible switch labels (their form round-trip is behavior-tested)');
   for (const key of ['lbl_context_prompt_enabled', 'lbl_blacklist_enabled', 'hint_prompt_whisper_only']) {
     assert((i18nContent.match(new RegExp(`${key}:`, 'g')) || []).length === 2,
       `${key} is localized in Spanish and English`);
@@ -395,7 +415,7 @@ async function runTests() {
     'the prompt hint says Parakeet ignores the prompt');
   // The vocabulary hints and placeholders follow the UI language, per vocabulary language.
   for (const key of ['hint_prompt_es', 'hint_prompt_en', 'ph_prompt_es', 'ph_prompt_en', 'hint_blacklist', 'ph_blacklist',
-    'update_no_release_notes', 'title_pill_hw', 'title_ui_language', 'aria_modal_close', 'lbl_port_n', 'err_copy_failed']) {
+    'update_no_release_notes', 'lbl_status_vad', 'lbl_status_websocket', 'lbl_status_model', 'lbl_status_device', 'lbl_status_input', 'title_ui_language', 'aria_modal_close', 'lbl_port_n', 'err_copy_failed']) {
     assert((i18nContent.match(new RegExp(`^    ${key}:`, 'gm')) || []).length === 2, `${key} is localized in Spanish and English`);
   }
   {
@@ -410,7 +430,7 @@ async function runTests() {
     // Guard: user-facing text goes through i18n. String literals with Spanish-only characters are allowed only on
     // lines tagged `i18n-allow` (locale data such as blacklist presets) and inside the browser-only mock backend
     // delimited by `i18n-allow-begin` / `i18n-allow-end`.
-    for (const file of ['app.js', 'runtime-settings.js']) {
+    for (const file of [...appSourceFiles(), 'runtime-settings.js']) {
       let inMock = false;
       const offenders = [];
       fs.readFileSync(path.join(__dirname, 'src', file), 'utf8').split('\n').forEach((line, i) => {
@@ -426,24 +446,16 @@ async function runTests() {
       .map((m) => m[0]).filter((tag) => !/data-i18n-(title|aria-label|placeholder)/.test(tag));
     assert(bareAttrs.length === 0, `Accented title/aria-label/placeholder attributes in index.html are translated${bareAttrs.length ? `: ${bareAttrs[0].slice(0, 70)}` : ''}`);
   }
-  assert(jsContent.includes('checkFollowOpencohostLanguage.checked = Boolean(config.follow_opencohost_language)')
-    && jsContent.includes('cfg.follow_opencohost_language = elements.checkFollowOpencohostLanguage.checked'),
-    'follow OpenCohost language toggle round-trips through the desktop draft and saved config');
   assert(htmlContent.includes('id="check-follow-opencohost-language"')
     && htmlContent.includes('data-i18n="hint_follow_opencohost_language"')
     && /<label class="switch-label">\s*<span class="switch-track"><input type="checkbox" id="check-follow-opencohost-language"/.test(htmlContent),
     'follow OpenCohost language toggle exposes an accessible switch with a hint');
-  assert(jsContent.includes('checkLivePartialSubtitles.checked = Boolean(config.live_partial_subtitles_enabled)')
-    && jsContent.includes('cfg.live_partial_subtitles_enabled = elements.checkLivePartialSubtitles.checked'),
-    'the live partial subtitles flag round-trips through the desktop draft and saved config');
   assert(htmlContent.includes('id="check-live-partial-subtitles-enabled"')
     && htmlContent.includes('data-i18n="lbl_live_partial_subtitles"')
     && htmlContent.includes('data-i18n="hint_live_partial_subtitles"'),
     'the live partial subtitles switch has a control, label and hint');
-  assert(jsContent.includes("listen('subtitle_partial'")
-    && jsContent.includes("listen('subtitle_cue'")
-    && htmlContent.includes('id="feed-partial-line"'),
-    'the preview listens for provisional text and has a dedicated line outside the feed');
+  assert(htmlContent.includes('id="feed-partial-line"'),
+    'the preview has a dedicated provisional line outside the feed (its events are behavior-tested)');
   assert(htmlContent.includes('id="select-profile"')
     && htmlContent.includes('id="slider-catchup-interval"')
     && htmlContent.includes('id="btn-open-session-folder"')
@@ -476,7 +488,7 @@ async function runTests() {
   assert(Boolean(mainElement && leftPane && rightPane
     && leftPane.parent === mainElement && rightPane.parent === mainElement),
   'Left settings and right preview panes are direct sibling children of main');
-  const appSource = fs.readFileSync(path.join(__dirname, 'src', 'app.js'), 'utf8');
+  const appSource = readAppSources();
   const appLookupIds = [...appSource.matchAll(/document\.getElementById\(['"]([^'"]+)['"]\)/g)]
     .map((match) => match[1]);
   const missingOrDuplicatedLookups = appLookupIds.filter((id) => allIds.filter((htmlId) => htmlId === id).length !== 1);
@@ -489,6 +501,15 @@ async function runTests() {
     'Subtitles focuses on presentation settings');
   assert(subtitlePane.includes('slider-ribbon-lines') && subtitlePane.includes('val-ribbon-lines'),
     'Subtitles retains the configured maximum Ribbon line control');
+  for (const id of ['slider-reading-cps', 'val-reading-cps', 'slider-min-duration', 'val-min-duration', 'slider-max-duration', 'val-max-duration']) {
+    assert(subtitlePane.includes(`id="${id}"`), `Subtitles offers the reading-speed control #${id}`);
+  }
+  const readingI18n = (await import('./src/i18n.js')).TRANSLATIONS;
+  for (const key of ['lbl_reading_cps', 'hint_reading_cps', 'lbl_min_duration', 'hint_min_duration', 'lbl_max_duration', 'hint_max_duration']) {
+    assert(subtitlePane.includes(`data-i18n="${key}"`) && readingI18n.es[key] && readingI18n.en[key], `Reading-speed string ${key} exists in es and en`);
+  }
+  assert(subtitlePane.includes('select-ribbon-order') && subtitlePane.includes('value="newest_top"') && subtitlePane.includes('value="newest_bottom"'),
+    'Subtitles offers the Ribbon stacking order (newest on top or below)');
   assert(advancedPane.includes('select-compute-device') && advancedPane.includes('select-model-size')
     && advancedPane.includes('slider-vad-threshold') && advancedPane.includes('select-backlog-policy')
     && advancedPane.includes('group-prompt') && advancedPane.includes('group-blacklist'),
@@ -502,10 +523,6 @@ async function runTests() {
     'Advanced contains the allowed local connections card, port inputs, and blocked attempts list');
   assert(/<span id="error-add-allowed-port"[^>]*role="alert"[^>]*aria-live="polite"/.test(advancedPane),
     'Allowed port error element has accessible role and aria-live semantics');
-  assert(appSource.includes("invoke('get_allowed_connections')")
-    && appSource.includes("invoke('allow_loopback_port'")
-    && appSource.includes("invoke('revoke_loopback_port'"),
-    'app.js invokes get_allowed_connections, allow_loopback_port, and revoke_loopback_port');
   assert(filesPane.includes('btn-open-session-folder') && filesPane.includes('check-continuous')
     && filesPane.includes('check-save-transcript') && filesPane.includes('check-save-vtt'),
     'Files groups session folder, continuity and export settings');
@@ -515,9 +532,6 @@ async function runTests() {
     'Styles provide visible keyboard focus and honor reduced-motion preference');
   assert(cssContent.includes('.obs-help summary:focus-visible'),
     'Collapsed OBS instructions expose a visible keyboard focus indicator');
-  assert(appSource.includes('cfg.subtitle_ribbon_max_lines = parseInt(elements.sliderRibbonLines.value, 10)')
-    && appSource.includes('elements.sliderRibbonLines.addEventListener'),
-    'Ribbon line input remains wired to saved config and its value display');
 
   const tabPanes = ['setup', 'subtitles', 'advanced', 'files'].map((name) => ({
     id: `tab-${name}`,
@@ -608,9 +622,6 @@ async function runTests() {
     && !i18nContent.includes('integration is complete'),
     'help copy describes active RNNoise and metadata-only events without interim wording');
 
-  const appJsContent = fs.readFileSync(path.join(__dirname, 'src', 'app.js'), 'utf8');
-  assert(/status\.ws_port === 0[\s\S]{0,120}t\('ws_off'\)/.test(appJsContent),
-    'WS pill shows an off label instead of port 0 when OBS is disabled');
   assert((i18nContent.match(/ws_off:/g) || []).length === 2,
     'ws_off is localized in Spanish and English');
 
@@ -639,12 +650,6 @@ async function runTests() {
   assert((i18nContent.match(/lbl_mcp_system_enabled:/g) || []).length === 2
     && (i18nContent.match(/hint_mcp_system_enabled:/g) || []).length === 2,
     'the MCP system opt-in label and hint are localized in Spanish and English');
-  assert(/cfg\.mcp_style_enabled\s*=\s*elements\.checkMcpStyleEnabled\.checked/.test(appJsContent)
-    && /checkMcpStyleEnabled[\s\S]{0,80}\.checked\s*=\s*config\.mcp_style_enabled/.test(appJsContent),
-    'the MCP style switch is read into and populated from the settings form');
-  assert(/cfg\.mcp_system_enabled\s*=\s*elements\.checkMcpSystemEnabled\.checked/.test(appJsContent)
-    && /checkMcpSystemEnabled[\s\S]{0,80}\.checked\s*=\s*config\.mcp_system_enabled/.test(appJsContent),
-    'the MCP system switch is read into and populated from the settings form');
   const externalClean = externalConfigUpdate({ hasUnsavedEdits: false, restartRequired: false, isRunning: true });
   assert(externalClean.refreshForm === true && externalClean.messageKey === 'toast_config_changed',
     'an external config change refreshes a form without unsaved edits');
@@ -748,8 +753,6 @@ async function runTests() {
   );
   assert(explicitProfile.rnnoise_enabled === true && explicitProfile.acoustic_events_enabled === false,
     'profiles apply explicit true and false optional audio values');
-  assert(appSource.includes('getDraft: () => collectFormData()'),
-    'profile selection captures current form edits before applying preset values');
   const profileCalls = [];
   const profileApplied = await persistAndApplyRuntimeConfig({
     before: savedBaseline,
@@ -804,8 +807,6 @@ async function runTests() {
     && monitorFeedText('not json') === '',
     'read-only feed shows subtitle text and ignores hello, theme and malformed frames');
   assert(htmlContent.includes('id="monitor-banner"'), 'Monitor Mode banner element exists');
-  assert(appSource.includes('new WebSocket(') && appSource.includes('currentStatus.monitor_mode'),
-    'desktop opens a read-only WebSocket feed and guards the toggle in Monitor Mode');
   assert(typeof runtimeSettings.audioStateKey === 'function'
     && runtimeSettings.audioStateKey({ is_running: true, audio_state: 'standby' }) === 'audio_standby'
     && runtimeSettings.audioStateKey({ is_running: true, audio_state: 'reconnecting' }) === 'audio_reconnecting'
@@ -840,7 +841,7 @@ async function runTests() {
   const { t, setLanguage, getLanguage, getProfilePresetData, PROFILE_I18N, applyTranslations, TRANSLATIONS } = await import('./src/i18n.js');
 
   // t() returns the key itself when it is missing, so a typo shows raw keys like "feed_empty" in the UI.
-  const appSourceForKeys = fs.readFileSync(path.join(__dirname, 'src', 'app.js'), 'utf8');
+  const appSourceForKeys = readAppSources();
   const literalKeys = [...new Set([...appSourceForKeys.matchAll(/\bt\('([a-z0-9_]+)'\)/g)].map((match) => match[1]))];
   for (const lang of ['es', 'en']) {
     const missing = literalKeys.filter((key) => !(key in TRANSLATIONS[lang]));
@@ -924,11 +925,11 @@ async function runTests() {
   assert(stableEn.label === 'Stable Streaming' && stableEn.samplePrompt.length > 0,
     'English stable streaming profile preset has label and prompt suggestion');
 
-  // 6. Verify version 1.6.5 consistency across workspace and manifests
+  // 6. Verify version 1.6.6 consistency across workspace and manifests
   const rootCargo = fs.readFileSync(path.join(__dirname, '..', 'Cargo.toml'), 'utf8');
-  assert(rootCargo.includes('version = "1.6.5"'), 'Root Cargo.toml has version 1.6.5');
+  assert(rootCargo.includes('version = "1.6.6"'), 'Root Cargo.toml has version 1.6.6');
   const tauriConf = JSON.parse(fs.readFileSync(path.join(__dirname, 'src-tauri', 'tauri.conf.json'), 'utf8'));
-  assert(tauriConf.version === '1.6.5', 'tauri.conf.json has version 1.6.5');
+  assert(tauriConf.version === '1.6.6', 'tauri.conf.json has version 1.6.6');
   // NSIS locates the previous install via HKCU\Software\<publisher>\<productName>;
   // every released build used "franguh", so changing it breaks upgrades and updates.
   assert(tauriConf.bundle.publisher === 'franguh',
@@ -964,15 +965,8 @@ async function runTests() {
     'Linux bundle (base merged with the Linux platform config) does not receive Windows-only ONNX runtime files');
   assert(htmlContent.includes('id="btn-runtime-repair"'), 'ASR runtime repair action exists');
   assert(htmlContent.includes('id="btn-runtime-cancel"'), 'ASR setup cancellation action exists');
-  assert(jsContent.includes("listen('runtime_setup_progress'"), 'Runtime setup progress is forwarded to the UI');
-  assert(jsContent.includes('status.asr_progress'), 'Worker model progress is read from typed service status');
-  assert(jsContent.includes("phase: 'downloading'"), 'Model download progress reaches the shared progress UI');
-  assert(jsContent.includes("'starting_worker', 'downloading'"), 'Cancellation stays enabled through model download and readiness');
-  assert(jsContent.includes("removeAttribute('value')"), 'Unknown byte totals render as indeterminate progress');
   assert(dtsContent.includes('asr_progress: AsrProgress | null'), 'Service status types carry optional model progress');
   assert(htmlContent.includes('id="runtime-setup-meter"'), 'Model progress can use determinate or indeterminate HTML progress');
-  assert(jsContent.includes("invoke('cancel_runtime_setup'"), 'Runtime setup cancellation command is wired');
-  assert(jsContent.includes("config.device || 'cpu'"), 'UI falls back to CPU only when a saved device is absent');
   assert(/<option value="cpu" id="device-cpu"[^>]*selected/.test(htmlContent), 'CPU is selected before saved configuration loads');
   assert(Object.entries(tauriConf.bundle.resources).some(([source, target]) =>
     source === '../../assets/*' && target === 'assets'),
@@ -999,8 +993,6 @@ async function runTests() {
 
   // The event panel ready line is translated through i18n, not hard-coded Spanish
   const i18nSource = fs.readFileSync(path.join(__dirname, 'src', 'i18n.js'), 'utf8');
-  assert(!jsContent.includes("'Panel de eventos listo.'"), 'Event panel ready log line is not hard-coded Spanish');
-  assert(jsContent.includes("t('log_events_ready')"), 'Event panel ready log line uses the log_events_ready i18n key');
   assert(i18nSource.includes("log_events_ready: 'Panel de eventos listo.'") && i18nSource.includes("log_events_ready: 'Event panel ready.'"),
     'i18n defines log_events_ready in both Spanish and English');
 
@@ -1043,7 +1035,7 @@ async function runTests() {
   assert(hooksContent.includes('liveaudio-desktop.exe'),
     'hooks.nsh identifies modern Rust desktop client to prevent false-positive uninstallation');
 
-  assert(t('app_version').includes('v1.6.5'), 'i18n app_version includes v1.6.5');
+  assert(t('app_version').includes('v1.6.6'), 'i18n app_version includes v1.6.6');
 
   // 7. Verify Accessible Modal System & 3rd Loading State Button
   assert(htmlContent.includes('id="modal-container"'), 'Accessible modal container element exists in index.html');
@@ -1092,11 +1084,24 @@ async function runTests() {
   assert(cssContent.includes('.form-group.device-dimmed'), 'Form group device-dimmed CSS exists');
   assert(htmlContent.includes('id="group-cpu-threads"'), 'CPU threads container has group-cpu-threads ID');
 
-  // Verify VAD pill is in main header status area and not inside status-detail-items
-  const headerStatusHtml = htmlContent.match(/<div class="header-status">([\s\S]*?)<\/details>/)?.[1] || '';
-  const detailItemsHtml = htmlContent.match(/<div class="status-detail-items">([\s\S]*?)<\/div>/)?.[1] || '';
-  assert(headerStatusHtml.includes('id="pill-vad"'), 'VAD pill is located in the main header status area');
-  assert(!detailItemsHtml.includes('id="pill-vad"'), 'VAD pill is not hidden inside status details');
+  // T16/T17: the Details menu is a label/value list and holds the VAD row.
+  const detailItemsHtml = htmlContent.match(/<div class="status-detail-items">([\s\S]*?)<\/details>/)?.[1] || '';
+  const headerStatusHtml = htmlContent.match(/<div class="header-status">([\s\S]*?)<details/)?.[1] || '';
+  assert(detailItemsHtml.includes('id="pill-vad"') && detailItemsHtml.includes('id="pill-vad-text"'),
+    'VAD row lives inside the Details menu');
+  assert(!headerStatusHtml.includes('id="pill-vad"'), 'VAD pill is no longer a standalone header pill');
+  for (const id of ['pill-ws-text', 'status-model', 'status-device', 'status-input']) {
+    assert(detailItemsHtml.includes(`id="${id}"`), `Details menu has the ${id} value row`);
+  }
+  assert(!htmlContent.includes('id="pill-hw"') && !/Configurado:/.test(appSource + fs.readFileSync(path.join(__dirname, 'src', 'runtime-settings.js'), 'utf8')),
+    'The old single hardware pill and the hardcoded "Configurado:" prefix are gone');
+  assert(/\.status-detail-items\s*\{[^}]*min-width:\s*240px[^}]*max-width:\s*calc\(100vw/.test(cssContent)
+    && /\.status-row-value\s*\{[^}]*overflow-wrap:\s*anywhere/.test(cssContent),
+    'Details menu has a sensible width, stays inside the window and lets values wrap');
+  assert(/#card-adv-engine\s+\.form-row\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s*;/.test(cssContent),
+    'Model and Compute are stacked in one column in the engine card');
+  assert(/select\.form-control\s*\{[^}]*max-width:\s*100%/.test(cssContent) && /\.form-group\s*\{[^}]*min-width:\s*0/.test(cssContent),
+    'Selects never force the width of their form group');
 
   // Verify translations for toggle logger and cuda device hint
   setLanguage('es');
@@ -1112,14 +1117,13 @@ async function runTests() {
   assert(htmlContent.includes('id="card-logger"') && htmlContent.includes('card logger-card collapsed'), 'Event Logger card is collapsed by default');
   assert(htmlContent.includes('id="btn-toggle-logger"') && htmlContent.includes('aria-expanded="false"') && htmlContent.includes('aria-controls="logger-console"'), 'Event Logger toggle button has accessible aria attributes indicating collapsed state');
   assert(htmlContent.includes('data-i18n="btn_toggle_logger_show"'), 'Event Logger toggle button shows expand action by default');
-  assert(appSource.includes('isLoggerCollapsed = true;'), 'Logger is collapsed by default in app.js');
 
   // 9. Verify Stream-Chat Subtitle Feed Component & Interactions
   assert(htmlContent.includes('id="card-subtitles-feed"'), 'Subtitle Feed card element exists in index.html');
   assert(htmlContent.includes('id="subtitles-feed-container"'), 'Subtitle Feed container element exists');
   assert(htmlContent.includes('id="feed-empty-state"'), 'Subtitle Feed empty state placeholder exists');
   assert(htmlContent.includes('id="feed-count-badge"'), 'Subtitle Feed count badge exists');
-  assert(htmlContent.includes('id="btn-test-subtitle"'), 'Subtitle Feed test button exists');
+  assert(!htmlContent.includes('btn-test-subtitle'), 'Subtitle Feed has no test button');
   assert(htmlContent.includes('id="btn-clear-feed"'), 'Subtitle Feed clear button exists');
   assert(htmlContent.includes('id="feed-action-menu"'), 'Subtitle Feed action dropdown menu exists');
   assert(htmlContent.includes('data-action="blacklist"')
@@ -1167,45 +1171,14 @@ async function runTests() {
   assert(t('toast_feed_cleared').length > 0, 'English feed cleared toast exists');
 
   // Verify JavaScript circular buffer, stick-to-bottom and blacklist logic in app.js
-  assert(appSource.includes('MAX_FEED_ITEMS = 120'), 'Feed enforces circular buffer with max 120 elements');
-  assert(appSource.includes('formatTimestamp'), 'Timestamp formatting helper exists');
-  assert(appSource.includes('addSubtitleToFeed'), 'addSubtitleToFeed helper exists');
-  assert(appSource.includes('clearSubtitleFeed'), 'clearSubtitleFeed helper exists');
-  assert(appSource.includes('addPhraseToBlacklist'), 'addPhraseToBlacklist helper exists');
-  assert(appSource.includes('addTermToInitialPrompt'), 'addTermToInitialPrompt helper exists');
-  assert(appSource.includes('openFeedActionMenu') && appSource.includes('closeFeedActionMenu'), 'Accessible dropdown menu handlers exist');
-  assert(appSource.includes('container.scrollHeight - container.scrollTop - container.clientHeight'),
-    'Smart stick-to-bottom checks scroll offset before inserting new subtitles');
-  assert(appSource.includes("listen('subtitle_cue'"), 'Real-time subtitle cues are wired to the feed');
-  assert(!/listen\('subtitle_cue'[\s\S]*?appendLogEntry/.test(appSource),
-    'Subtitles are exclusive to the stream feed and excluded from event logger console');
-  assert(appSource.includes("itemElement.classList.add('feed-item-blocked')"),
-    'Blacklisting a phrase strikes through and marks the feed item as blocked');
 
-  // Probar (test subtitle): one feed entry per click, via the subtitle_cue event only
-  assert(!/addSubtitleToFeed\(cue\.text/.test(appSource),
-    'Probar does not append the returned cue; the subtitle_cue event is the single feed path');
-  assert(!appSource.includes('samplePhrases') && !appSource.includes('Math.random() * samplePhrases'),
-    'Probar sends one fixed localized test line instead of random marketing phrases');
-  assert(appSource.includes("invoke('send_test_subtitle', { text: testText, style })"),
-    'Probar sends the localized test text to the backend');
-  setLanguage('es');
-  assert(t('test_subtitle_text') === 'Subtítulo de prueba de LiveAudio',
-    'Spanish test subtitle text is localized');
-  setLanguage('en');
-  assert(t('test_subtitle_text') === 'LiveAudio test subtitle',
-    'English test subtitle text is localized');
-  setLanguage('es');
+  // The feed test button was removed: the UI no longer sends test subtitles
+  assert(!jsContent.includes('btnTestSubtitle') && !jsContent.includes("invoke('send_test_subtitle'"),
+    'The app no longer wires a feed test button');
+  assert(t('feed_clear_title') && t('feed_clear_message') && t('feed_clear_confirm'),
+    'Clear feed confirmation copy is localized');
 
   // Close guard: confirm before closing while this window owns a running session
-  assert(/onCloseRequested\(async \(event\) =>/.test(appSource) && /event\.preventDefault\(\);/.test(appSource),
-    'Window close is intercepted with onCloseRequested so an owned session can be confirmed first');
-  assert(appSource.includes('currentStatus.is_running && !currentStatus.monitor_mode'),
-    'Close guard prompts only for a session this window owns, not Monitor Mode');
-  assert(/if \(closeConfirmed[\s\S]*?return;/.test(appSource) && /closeConfirmed = true;\s*await appWindow\.close\(\)/.test(appSource),
-    'Confirmed close re-enters close without prompting again');
-  assert(/if \(ok\) \{[\s\S]*?closeConfirmed = true/.test(appSource) && !appSource.includes('appWindow.destroy'),
-    'Cancel keeps the window open and confirm reuses the graceful close path');
   setLanguage('es');
   assert(t('close_confirm_title') === 'Cerrar LiveAudio' && t('close_confirm_action') === 'Detener y cerrar',
     'Spanish close confirmation copy is localized');
@@ -1213,19 +1186,15 @@ async function runTests() {
   assert(t('close_confirm_title') === 'Close LiveAudio' && t('close_confirm_action') === 'Stop and close',
     'English close confirmation copy is localized');
   setLanguage('es');
-  // Close guard also covers an in-flight NVIDIA install and a style save that failed
-  assert(/onCloseRequested[\s\S]*?nvidiaCardState === 'installing'[\s\S]*?styleDirty/.test(appSource),
-    'Close guard warns while the NVIDIA runtime installs or a style save failed');
+  // Close guard also covers an in-flight NVIDIA install
   for (const lang of ['es', 'en']) {
     setLanguage(lang);
     for (const key of ['close_install_message', 'close_install_detail', 'close_install_action',
-      'close_style_message', 'close_style_detail', 'close_style_action', 'toast_config_corrupt_backup']) {
+      'toast_config_corrupt_backup']) {
       assert(t(key) && t(key) !== key, `${key} is localized (${lang})`);
     }
   }
   assert(t('toast_config_corrupt_backup').includes('{name}'), 'Corrupt config toast names the backup file');
-  assert(/invoke\('take_startup_warning'\)/.test(appSource) && /toast_config_corrupt_backup/.test(appSource),
-    'Startup shows a one-time warning when config.json was moved aside');
   setLanguage('es');
 
   // Visual and i18n defects from the 2026-10-14 screenshot
@@ -1242,32 +1211,14 @@ async function runTests() {
   assert(t('runtime_setup_worker_starting') === 'Starting the ASR worker and waiting for it to become ready…',
     'English ASR worker startup line is localized');
   setLanguage('es');
-  assert(appSource.includes("phase === 'starting_worker'") && appSource.includes("t('runtime_setup_worker_starting')"),
-    'Startup progress line uses the localized text for the starting_worker phase');
   assert(!/\.feed-item\.feed-item-blocked\s*\{[^}]*opacity/.test(cssContent)
     && /\.feed-item\.feed-item-blocked\s*>\s*\.feed-item-body\s*\{[^}]*opacity/.test(cssContent),
     'Blocked feed items dim only their text, so the kebab menu opacity matches other items');
   assert(/#runtime-setup-progress\[hidden\]\s*\{\s*display:\s*none/.test(cssContent)
     && /#runtime-setup-meter\s*\{[^}]*width:\s*100%/.test(cssContent),
     'Startup progress block is styled as hint text with a full-width meter, hidden when idle');
-  assert(appSource.includes('elements.inputObsUrl.title = obs.url'),
-    'Truncated OBS URL field exposes the full URL as a tooltip');
 
   // Verify robust state synchronization, serialized queue, keyboard navigation and bounds clamping
-  assert(appSource.includes('adoptSavedConfig(newConfig, saved);'),
-    'savedConfig baseline is synchronized from the backend-returned config on blacklist and prompt additions');
-  assert(appSource.includes('queueConfigSave'),
-    'Config saves are serialized through queueConfigSave to prevent race conditions');
-  assert(appSource.includes('markFeedItemsBlocked'),
-    'markFeedItemsBlocked marks all occurrences of blacklisted phrases in the feed');
-  assert(appSource.includes("e.key === 'ArrowDown'") && appSource.includes("e.key === 'ArrowUp'"),
-    'Feed action dropdown supports ARIA keyboard arrow navigation');
-  assert(appSource.includes('viewportWidth') && appSource.includes('viewportHeight'),
-    'Dropdown menu position is bounded within window viewport boundaries');
-  assert(appSource.includes('copyTextFallback'),
-    'Clipboard copying provides resilient execCommand fallback');
-  assert(appSource.includes('prunedHeight'),
-    'Circular buffer pruning compensates scroll offset when user is reading history');
 
   // Guard: the Rust restart-required list must mirror the desktop runtime list (minus the two keys
   // that never need a service restart: the device selection and the output folder)
@@ -1283,37 +1234,8 @@ async function runTests() {
   assert(restartKeysBody && runtimeKeysBody && onlyInRust.length === 0 && onlyInRuntime.length === 0,
     `RESTART_REQUIRED_KEYS mirrors RUNTIME_SETTINGS (only in Rust: [${onlyInRust}], only in JS: [${onlyInRuntime}])`);
 
-  // The Save button goes through the same queue as style saves, so the two never interleave
-  assert(/saveGeneralConfig = \(\) => queueConfigSave\(/.test(appJsContent) && /btnSaveConfig\.addEventListener\('click', \(\) => saveGeneralConfig\(\)\)/.test(appJsContent),
-    'Save button routes its save through queueConfigSave');
 
-  // Style saves adopt the config save_subtitle_style returns, so a later style save cannot revert server-side changes
-  const styleSaveBody = (appJsContent.match(/async function saveSubtitleStyle\(\) \{([\s\S]*?)\n\}/) || [])[1] || '';
-  assert(/const updated = await invoke\('save_subtitle_style'/.test(styleSaveBody)
-    && /adoptSavedStyle\(/.test(styleSaveBody)
-    && !/savedConfig = \{ \.\.\.savedConfig, subtitle_theme/.test(styleSaveBody),
-    'Style save adopts the config returned by save_subtitle_style, not a copy of the pre-save payload');
-  // An external theme change refreshes the Style tab even when the general form has unsaved edits
-  const externalHandler = (appJsContent.match(/function handleExternalConfigChange\(([\s\S]*?)\n\}/) || [])[0] || '';
-  assert(/changed_keys/.test(externalHandler)
-    && /refreshStyleTab\(config\)/.test(externalHandler)
-    && /async function refreshStyleTab|function refreshStyleTab\(/.test(appJsContent),
-    'External subtitle theme changes refresh the Style tab even when the form is dirty');
 
-  // Save handlers adopt the config the backend returns (it may hold external edits), never the form values
-  const adoptingBlacklistOrPromptSaves = appJsContent.match(
-    /const saved = await invoke\('save_config', \{ config: newConfig, base: savedConfig \}\);\s*adoptSavedConfig\(newConfig, saved\);/g
-  ) || [];
-  assert(adoptingBlacklistOrPromptSaves.length >= 2,
-    'Blacklist and prompt saves adopt the config the backend returned, sent config as the reference');
-  assert(!/populateForm\(saved\)|populateForm\(backendConfig\)/.test(appJsContent),
-    'Save handlers never overwrite the whole form with the backend config (would drop edits made during the save)');
-  assert(!/savedConfig = structuredClone\(newConfig\)/.test(appJsContent)
-    && !/savedConfig = structuredClone\(updatedConfig\)/.test(appJsContent),
-    'No save handler takes the saved baseline from the form instead of the backend');
-  assert(/backendConfig = await invoke\('save_config', \{ config, base: savedConfig \}\)/.test(appJsContent)
-    && /adoptSavedConfig\(updatedConfig, backendConfig\)/.test(appJsContent),
-    'Runtime settings save adopts the backend config, sent config as the reference');
   // Behavior: fields the user edited while the save was in flight keep the user's value; untouched fields take the backend value
   const mergeSavedConfigIntoForm = runtimeSettings.mergeSavedConfigIntoForm;
   assert(typeof mergeSavedConfigIntoForm === 'function', 'mergeSavedConfigIntoForm helper is exported');
@@ -1334,8 +1256,6 @@ async function runTests() {
     'Feed container has localized aria-label attribute');
   assert(htmlContent.includes('data-i18n-title="title_feed_count"'),
     'Feed counter badge has localized title attribute');
-  assert(htmlContent.includes('data-i18n-title="title_test_subtitle"'),
-    'Test subtitle button has localized title attribute');
   assert(htmlContent.includes('data-i18n-title="title_clear_feed"'),
     'Clear feed button has localized title attribute');
   setLanguage('es');
@@ -1522,7 +1442,7 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
   savedPresets = [];
 
   // U2: installed fonts, preset base style, time on screen, preview timeline
-  const { fontChoices, presetOptionValue, presetNameFromOption, previewWordDelays, previewHoldMs } = styleHelpers;
+  const { fontChoices, presetOptionValue, presetNameFromOption, previewWordDelays, PREVIEW_HOLD_MS } = styleHelpers;
   assert(typeof fontChoices === 'function' && JSON.stringify(fontChoices(['Bahnschrift', 'Arial'], ['Segoe UI'], 'Arial')) === JSON.stringify(['Bahnschrift', 'Arial']),
     'The font list is the installed families when there are any');
   assert(JSON.stringify(fontChoices([], ['Segoe UI', 'Arial'], 'Segoe UI')) === JSON.stringify(['Segoe UI', 'Arial']),
@@ -1534,16 +1454,10 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     'An installed font round-trips through the theme');
   assert(!('--sub-font-family' in themeFromControls({ ...defaultControls, fontFamily: "Evil'; } x{" })),
     'A font name outside the safe charset is not emitted');
-  assert(SUBTITLE_STYLE_DEFAULTS.lifetime === 5 && !('--sub-lifetime' in themeFromControls(defaultControls)),
-    'Time on screen defaults to 5 s and is not written at its default');
-  assert(themeFromControls({ ...defaultControls, lifetime: 8 })['--sub-lifetime'] === '8s'
-    && themeFromControls({ ...defaultControls, lifetime: 99 })['--sub-lifetime'] === '15s'
-    && themeFromControls({ ...defaultControls, lifetime: 0.2 })['--sub-lifetime'] === '1.5s',
-  'Time on screen is written in seconds and clamped to 1.5-15 s');
-  assert(controlsFromTheme({ '--sub-lifetime': '8s' }).lifetime === 8 && controlsFromTheme({}).lifetime === 5,
-    'Time on screen reads back from the theme');
-  assert(themeFromControls({ ...defaultControls }, { '--sub-lifetime': '9s' })['--sub-lifetime'] === undefined,
-    'The Style tab owns --sub-lifetime');
+  assert(!('lifetime' in SUBTITLE_STYLE_DEFAULTS) && !('--sub-lifetime' in themeFromControls(defaultControls)) && !('lifetime' in controlsFromTheme({ '--sub-lifetime': '8s' })),
+    'The Style tab no longer has a time on screen control (Subtitles owns it)');
+  assert(themeFromControls({ ...defaultControls }, { '--sub-lifetime': '9s' })['--sub-lifetime'] === '9s',
+    'A saved --sub-lifetime is kept untouched (back-compat for older overlays)');
   const withStyle = savePreset([], 'Night', { '--sub-color': '#112233' }, 'neon');
   assert(withStyle.presets[0].style === 'neon' && !('style' in savePreset([], 'Night', {}).presets[0]),
     'savePreset records the base style when given');
@@ -1557,8 +1471,7 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
   for (const [style, max] of [['karaoke', 25], ['rgb', 50], ['typewriter', 40]]) {
     assert(overlaySource.includes(`Math.min(${max}, REVEAL_BUDGET_MS`), `The preview stagger for ${style} matches the overlay (${max} ms)`);
   }
-  assert(previewHoldMs(5) === 3000 && previewHoldMs(1.5) === 1500,
-    'The preview holds the line for the time on screen, capped at 3 s');
+  assert(PREVIEW_HOLD_MS === 3000, 'The preview holds the line for a fixed 3 s');
 
   // 12. Style tab markup and localization (index.html, i18n.js)
   const styleSection = htmlContent.match(/<section id="tab-style"[\s\S]*?<\/section>/)?.[0] || '';
@@ -1571,16 +1484,17 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     'select-sub-weight', 'select-sub-animation',
     'input-sub-color', 'input-sub-bg', 'check-sub-bg-custom', 'input-sub-bg-opacity', 'input-sub-anim-duration', 'sub-style-preview',
     'optgroup-sub-presets', 'input-sub-preset-name', 'btn-sub-preset-save',
-    'btn-sub-preset-delete', 'sub-style-status', 'input-sub-lifetime', 'btn-sub-preview-play',
+    'btn-sub-preset-delete', 'sub-style-status', 'btn-sub-preview-play',
   ];
   for (const id of styleControlIds) {
     assert(styleSection.includes(`id="${id}"`), `Style tab contains #${id}`);
   }
+  assert(!htmlContent.includes('input-sub-lifetime'), 'Time on screen is no longer a Style control');
   const styleLabelKeys = [
     'tab_style', 'lbl_sub_font', 'lbl_sub_font_size', 'lbl_sub_letter_spacing', 'lbl_sub_word_spacing',
     'lbl_sub_weight', 'opt_weight_400', 'opt_weight_700',
     'opt_weight_900', 'lbl_sub_animation', 'opt_anim_pop', 'opt_anim_fade', 'opt_anim_none', 'lbl_sub_color',
-    'lbl_sub_bg', 'lbl_sub_bg_custom', 'lbl_sub_bg_opacity', 'lbl_sub_anim_duration', 'sub_style_preview_text', 'hint_sub_style_live', 'lbl_sub_my_styles', 'lbl_sub_lifetime', 'title_sub_preview_play',
+    'lbl_sub_bg', 'lbl_sub_bg_custom', 'lbl_sub_bg_opacity', 'lbl_sub_anim_duration', 'sub_style_preview_text', 'hint_sub_style_live', 'lbl_sub_my_styles', 'title_sub_preview_play',
     'lbl_sub_preset_name', 'btn_sub_preset_save', 'btn_sub_preset_delete',
     'sub_preset_saved', 'sub_preset_deleted', 'sub_preset_loaded', 'sub_preset_err_name',
     'sub_preset_err_limit', 'sub_style_save_failed', 'lbl_sub_builtin_style', 'hint_sub_builtin_style',
@@ -1588,12 +1502,6 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
   const i18nModule = await import('./src/i18n.js');
   const missingKeys = styleLabelKeys.filter((key) => !i18nModule.TRANSLATIONS.es?.[key] || !i18nModule.TRANSLATIONS.en?.[key]);
   assert(missingKeys.length === 0, `Style strings exist in both es and en (missing: ${missingKeys.join(', ') || 'none'})`);
-  const styleAppSource = fs.readFileSync(path.join(__dirname, 'src', 'app.js'), 'utf8');
-  assert(styleAppSource.includes('queueConfigSave(saveSubtitleStyle)'),
-    'Style saves go through the config save queue, so they never interleave with general saves');
-  assert(styleAppSource.includes('loadPresetTheme(preset)') && styleAppSource.includes('subtitle_theme: { ...loaded.theme }'),
-    'Choosing a saved style makes the loaded theme the current subtitle theme before saving');
-  assert(styleAppSource.includes("invoke('list_system_fonts')"), 'The Style tab asks the backend for the installed fonts');
   assert(!styleSection.includes('select-sub-preset') && !styleSection.includes('btn-sub-preset-load') && styleSection.includes('<optgroup id="optgroup-sub-presets"'),
     'Saved styles live in the style selector, not in a second dropdown');
 
@@ -1624,15 +1532,6 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
   assert(JSON.stringify(inFlight.subtitle_theme) === JSON.stringify(newTheme) && inFlight.blacklist === 'typed earlier',
     'Adopting a style save while the user types keeps the general form intact');
 
-  const populateFormBody = (styleAppSource.match(/function populateForm\(config[\s\S]*?\n\}/) || [])[0] || '';
-  assert(populateFormBody.length > 0 && !/populateStyleControls\(/.test(populateFormBody),
-    'populateForm never repopulates style controls, so general saves cannot revert Style tab edits');
-  const styleSaveBodyNow = (styleAppSource.match(/async function saveSubtitleStyle\(\) \{([\s\S]*?)\n\}/) || [])[1] || '';
-  assert(/adoptSavedStyle\(/.test(styleSaveBodyNow) && !/adoptSavedConfig\(/.test(styleSaveBodyNow),
-    'Style save adopts only the style fields returned by save_subtitle_style');
-  const renderStyleTabBody = (styleAppSource.match(/function renderStyleTab\([\s\S]*?\n\}/) || [])[0] || '';
-  assert(/renderStyleTab\(updated\)/.test(styleSaveBodyNow) && /if \(!force && styleDirty\) return;/.test(renderStyleTabBody),
-    'Style controls re-render from the saved theme only when no edit happened since the send');
 
   // 13. Color pickers show a visible swatch (F2). Structural check: the text-input padding must not
   // shrink the picker, so a scoped rule gives the color input its own box and swatch.
@@ -1667,16 +1566,6 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     'A general save keeps the form copy of subtitle_style and adopts the other backend fields');
   assert(runtimeSettings.adoptSavedStyle({ subtitle_style: 'default', blacklist: 'x' }, { subtitle_style: 'karaoke' }).subtitle_style === 'karaoke',
     'A style save adopts the backend subtitle_style');
-  const styleAppBody = (styleAppSource.match(/async function saveSubtitleStyle\(\) \{([\s\S]*?)\n\}/) || [])[1] || '';
-  assert(/invoke\('save_subtitle_style', \{ theme, presets, subtitleStyle/.test(styleAppBody),
-    'Style save sends the built-in style with the theme and presets');
-  assert(/selectSubtitleStyle\.addEventListener\('change'[\s\S]{0,200}scheduleSubtitleStyleSave\(0\)/.test(styleAppSource),
-    'Choosing a built-in style saves it immediately through the style save path');
-  assert(!/cfg\.subtitle_style = elements\.selectSubtitleStyle/.test(styleAppSource),
-    'The general form does not read the built-in style select');
-  assert(/subStylePreviewText\.className = `sub-box visible style-\$\{/.test(styleAppSource)
-    && /id="sub-style-preview-text"/.test(htmlContent),
-    'The Style tab preview shows the chosen built-in style');
 
   // 15. Style tab through the real app.js (vm harness): save -> adopt, edits during a save, external changes
   // The stub has no <option> elements, so the model select keeps ''; the blacklists and flags are set so the form round-trips.
@@ -1687,7 +1576,8 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     save_vtt_enabled: false, rnnoise_enabled: false, mcp_style_enabled: false, mcp_system_enabled: false, acoustic_events_enabled: false, live_partial_subtitles_enabled: false, asr_backend: 'auto',
     selected_profile_id: 'balanced', profile_mode: 'preset',
     subtitle_style: 'default', subtitle_theme: {}, subtitle_presets: [], subtitle_display_mode: 'adaptive',
-    subtitle_ribbon_max_lines: 3, subtitle_backlog_policy: 'auto', subtitle_max_live_delay_sec: 10,
+    subtitle_ribbon_max_lines: 3, subtitle_ribbon_order: 'newest_top', subtitle_reading_cps: 15, subtitle_min_duration_sec: 5, subtitle_max_duration_sec: 15,
+    subtitle_backlog_policy: 'auto', subtitle_max_live_delay_sec: 10,
     subtitle_catchup_interval_sec: 2, vad_speech_pad_ms: 200, vad_threshold: 0.5,
     check_updates_enabled: true,
   };
@@ -1696,8 +1586,10 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     h.el('input-sub-color').value = '#ff0000';
     h.el('input-sub-color').dispatch('input');
     await h.runTimers();
+    assert(h.styleSaves().length === 0, 'T18: a Style control change is not saved on its own (manual save)');
+    await h.pressSave();
     assert(h.styleSaves().length === 1 && h.backend.config.subtitle_theme['--sub-color'] === '#ff0000',
-      'A Style control change is saved after the debounce');
+      'A Style control change is saved by the footer Save');
     assert(h.el('input-sub-color').value === '#ff0000' && h.app.currentConfig.subtitle_theme['--sub-color'] === '#ff0000',
       'Adopting the saved style keeps the new value on screen and in the config');
   }
@@ -1706,14 +1598,15 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     h.backend.holdStyleSaves = true;
     h.el('input-sub-color').value = '#ff0000';
     h.el('input-sub-color').dispatch('input');
-    await h.runTimers();
+    h.el('btn-save-config').click();
+    await h.settle();
     h.el('input-sub-color').value = '#00ff00';
     h.el('input-sub-color').dispatch('input');
     h.backend.release();
     await h.settle();
-    assert(h.el('input-sub-color').value === '#00ff00', 'An edit typed during the in-flight save survives its adoption');
+    assert(h.el('input-sub-color').value === '#00ff00' && h.el('chip-sub-style-unsaved').hidden === false, 'An edit typed during the in-flight save survives its adoption and stays unsaved');
     h.backend.holdStyleSaves = false;
-    await h.runTimers();
+    await h.pressSave();
     assert(h.backend.config.subtitle_theme['--sub-color'] === '#00ff00', 'The edit typed during the save is sent by the next save');
   }
   {
@@ -1726,7 +1619,7 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
       'An external built-in style change reaches the Style tab while the general form is dirty');
     h.el('input-sub-color').value = '#ff0000';
     h.el('input-sub-color').dispatch('input');
-    await h.runTimers();
+    await h.pressSave();
     assert(h.styleSaves().at(-1)?.args.subtitleStyle === 'neon',
       'The next style save sends the externally changed built-in style, not the stale one');
   }
@@ -1739,8 +1632,8 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     await h.emit('config_changed', { config: { ...styleBaseConfig, subtitle_style: 'karaoke', ws_port: 9100 }, changed_keys: ['subtitle_style', 'ws_port'], restart_required: false });
     assert(h.el('select-subtitle-style').value === 'neon' && h.app.currentConfig.subtitle_style === 'neon',
       'An unsent built-in pick survives an external refresh of the general form');
-    await h.runTimers();
-    assert(h.styleSaves().at(-1)?.args.subtitleStyle === 'neon', 'The pending style save sends the user pick, not the disk value');
+    await h.pressSave();
+    assert(h.styleSaves().at(-1)?.args.subtitleStyle === 'neon', 'The unsaved style pick is sent by Save, not the disk value');
   }
   {
     // A failed style save shows the error; the next edit retries; a successful save clears the error and the dirty state
@@ -1749,13 +1642,13 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     h.backend.failStyleSaves = 1;
     h.el('input-sub-color').value = '#ff0000';
     h.el('input-sub-color').dispatch('input');
-    await h.runTimers();
-    assert(statusText() === t('sub_style_save_failed'), 'A failed style save shows the error');
+    await h.pressSave();
+    assert(statusText() === t('sub_style_save_failed') && h.app.styleDirty === true, 'A failed style save shows the error and keeps the edit unsaved');
     h.el('input-sub-color').value = '#00ff00';
     h.el('input-sub-color').dispatch('input');
-    await h.runTimers();
+    await h.pressSave();
     assert(h.backend.config.subtitle_theme['--sub-color'] === '#00ff00' && h.app.styleDirty === false,
-      'The next edit retries the save, and a successful save clears the unsent state');
+      'The next Save retries, and a successful save clears the unsaved state');
     assert(statusText() === '', 'A successful save clears the error text');
   }
   {
@@ -1765,18 +1658,18 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     h.el('input-sub-preset-name').value = 'mine';
     h.el('btn-sub-preset-save').click();
     await h.confirmModal();
-    await h.runTimers();
-    assert(h.backend.config.subtitle_presets.some((preset) => preset.name === 'mine'), 'A preset save is written through the style save');
+    await h.pressSave();
+    assert(h.backend.config.subtitle_presets.some((preset) => preset.name === 'mine'), 'A preset save is written by Save');
     assert(statusText() === t('sub_preset_saved'), 'The preset saved message stays visible after its style save resolves');
     h.el('select-subtitle-style').value = 'preset:mine';
     h.el('select-subtitle-style').dispatch('change');
-    await h.runTimers();
+    await h.pressSave();
     assert(statusText() === t('sub_preset_loaded'), 'The preset loaded message stays visible after its style save resolves');
     h.el('btn-sub-preset-delete').click();
     await h.confirmModal();
-    await h.runTimers();
+    await h.pressSave();
     assert(h.backend.config.subtitle_presets.length === 0 && statusText() === t('sub_preset_deleted'),
-      'A preset delete is written through the style save and its message stays visible');
+      'A preset delete is written by Save and its message stays visible');
   }
   {
     // My styles: a saved preset applies its base style and tokens from the style selector, and saving records the base style
@@ -1785,12 +1678,12 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
       { name: 'old', tokens: { '--sub-color': '#ff0000' } },
     ] }, { systemFonts: ['Bahnschrift', 'Segoe UI'] });
     const picker = h.el('select-subtitle-style');
-    const choose = async (value) => { picker.value = value; picker.dispatch('change'); await h.runTimers(); };
+    const choose = async (value) => { picker.value = value; picker.dispatch('change'); await h.pressSave(); };
     assert(h.backend.calls.some((call) => call.cmd === 'list_system_fonts'), 'The installed fonts are requested on load');
     await choose('preset:green');
     assert(h.backend.config.subtitle_style === 'neon' && h.backend.config.subtitle_theme['--sub-color'] === '#00ff00'
-      && h.backend.config.subtitle_theme['--sub-lifetime'] === '8s' && h.el('input-sub-lifetime').value == 8 && picker.value === 'preset:green',
-    'Choosing a saved style applies its base style and tokens, saves them and keeps it selected');
+      && h.backend.config.subtitle_theme['--sub-lifetime'] === '8s' && picker.value === 'preset:green',
+    'Choosing a saved style applies its base style and tokens, saves them on Save and keeps it selected');
     await choose('preset:old');
     assert(h.backend.config.subtitle_style === 'neon' && h.backend.config.subtitle_theme['--sub-color'] === '#ff0000' && !('--sub-lifetime' in h.backend.config.subtitle_theme),
       'A preset without a base style keeps the style in use and replaces the tokens');
@@ -1799,17 +1692,17 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     h.el('input-sub-preset-name').value = 'mine';
     h.el('btn-sub-preset-save').click();
     await h.confirmModal();
-    await h.runTimers();
+    await h.pressSave();
     assert(h.backend.config.subtitle_presets.find((preset) => preset.name === 'mine')?.style === 'bold' && picker.value === 'preset:mine',
       'Saving records the current built-in style and selects the new saved style');
     h.el('btn-sub-preset-delete').click();
     await h.confirmModal();
-    await h.runTimers();
+    await h.pressSave();
     assert(!h.backend.config.subtitle_presets.some((preset) => preset.name === 'mine') && picker.value === 'bold',
       'Deleting the selected saved style returns the selector to its base style');
     h.el('select-sub-font').value = 'Bahnschrift';
     h.el('select-sub-font').dispatch('input');
-    await h.runTimers();
+    await h.pressSave();
     assert(h.backend.config.subtitle_theme['--sub-font-family'] === 'Bahnschrift', 'An installed font is saved in the theme');
   }
   {
@@ -1818,7 +1711,7 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
       { name: 'Plynte', tokens: { '--sub-font-family': 'Bahnschrift', '--sub-font-size': '40px', '--sub-color': '#00ff00' } },
     ] }, { systemFonts: ['Bahnschrift', 'Segoe UI'] });
     const picker = h.el('select-subtitle-style');
-    const choose = async (value) => { picker.value = value; picker.dispatch('change'); await h.runTimers(); };
+    const choose = async (value) => { picker.value = value; picker.dispatch('change'); await h.pressSave(); };
     await choose('preset:Plynte');
     assert(h.backend.config.subtitle_theme['--sub-color'] === '#00ff00' && h.el('input-sub-preset-name').value === 'Plynte',
       'Precondition: the saved style is loaded');
@@ -1863,7 +1756,7 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     const h = await loadAppHarness(styleBaseConfig);
     h.el('input-sub-letter-spacing').value = '3';
     h.el('input-sub-letter-spacing').dispatch('input');
-    await h.runTimers();
+    await h.pressSave();
     assert(h.styleSaves().at(-1)?.args.theme['--sub-letter-spacing'] === '3px', 'A letter spacing change is sent as --sub-letter-spacing');
     assert(Number(h.el('input-sub-letter-spacing').value) === 3 && h.el('val-sub-letter-spacing').textContent === '3px'
       && h.app.currentConfig.subtitle_theme['--sub-letter-spacing'] === '3px',
@@ -1874,7 +1767,7 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     const h = await loadAppHarness(styleBaseConfig);
     h.el('input-sub-word-spacing').value = '4';
     h.el('input-sub-word-spacing').dispatch('input');
-    await h.runTimers();
+    await h.pressSave();
     assert(h.styleSaves().at(-1)?.args.theme['--sub-word-spacing'] === '4px', 'A word spacing change is sent as --sub-word-spacing');
     assert(Number(h.el('input-sub-word-spacing').value) === 4 && h.el('val-sub-word-spacing').textContent === '4px'
       && h.app.currentConfig.subtitle_theme['--sub-word-spacing'] === '4px',
@@ -1955,7 +1848,7 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
       'card-style-preview': ['title_style_card_preview', 'sub-style-preview', 'btn-sub-preview-play'],
       'card-style-text': ['title_style_card_text', 'select-sub-font', 'input-sub-font-size', 'select-sub-weight', 'input-sub-color', 'input-sub-letter-spacing', 'input-sub-word-spacing'],
       'card-style-background': ['title_style_card_background', 'check-sub-bg-custom', 'input-sub-bg', 'input-sub-bg-opacity'],
-      'card-style-animation': ['title_style_card_animation', 'select-sub-animation', 'input-sub-anim-duration', 'input-sub-lifetime'],
+      'card-style-animation': ['title_style_card_animation', 'select-sub-animation', 'input-sub-anim-duration'],
     };
     for (const [card, needles] of Object.entries(expected)) {
       const body = cardBody(card);
@@ -1967,9 +1860,9 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     assert(/id="chip-sub-style-unsaved"[^>]*\bhidden\b/.test(section) && /id="chip-sub-style-unsaved"[^>]*role="status"/.test(section),
       'The unsaved-changes chip starts hidden and is a status region');
     const keys = ['title_style_card_style', 'title_style_card_preview', 'title_style_card_text', 'title_style_card_background', 'title_style_card_animation',
-      'btn_sub_style_reset', 'sub_style_unsaved', 'sub_style_reset_done', 'sub_reset_title', 'sub_reset_message', 'sub_reset_confirm',
+      'btn_sub_style_reset', 'unsaved_chip', 'sub_style_reset_done', 'sub_reset_title', 'sub_reset_message', 'sub_reset_confirm',
       'sub_save_title', 'sub_save_message', 'sub_save_confirm', 'sub_delete_title', 'sub_delete_message', 'sub_delete_confirm',
-      'sub_unsaved_title', 'sub_unsaved_message', 'btn_sub_unsaved_save', 'btn_sub_unsaved_discard', 'badge_info_label'];
+      'unsaved_title', 'unsaved_message', 'btn_unsaved_save', 'btn_unsaved_discard', 'hint_sub_style_live', 'badge_info_label'];
     const missing = keys.filter((key) => !i18nModule.TRANSLATIONS.es?.[key] || !i18nModule.TRANSLATIONS.en?.[key]);
     assert(missing.length === 0, `U5 strings exist in es and en (missing: ${missing.join(', ') || 'none'})`);
   }
@@ -2012,26 +1905,26 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     assert(modalOpen() && h.el('modal-title').textContent === t('sub_save_title') && h.el('modal-message').textContent.includes('mine'),
       'Save asks for confirmation and names the style');
     h.cancelModal();
-    await h.runTimers();
+    await h.pressSave();
     assert(h.backend.config.subtitle_presets.length === 0 && h.app.currentConfig.subtitle_presets.length === 0, 'Cancelling the save stores nothing');
     h.el('btn-sub-preset-save').click();
     await h.settle();
     await h.confirmModal();
-    await h.runTimers();
+    await h.pressSave();
     assert(h.backend.config.subtitle_presets.some((preset) => preset.name === 'mine'), 'Confirming the save stores the style');
     h.el('select-subtitle-style').value = 'preset:mine';
     h.el('select-subtitle-style').dispatch('change');
-    await h.runTimers();
+    await h.pressSave();
     h.el('btn-sub-preset-delete').click();
     await h.settle();
     assert(modalOpen() && h.el('modal-title').textContent === t('sub_delete_title') && h.el('modal-message').textContent.includes('mine') && h.backend.config.subtitle_presets.length === 1,
       'Delete asks for confirmation and removes nothing yet');
     h.cancelModal();
-    await h.runTimers();
+    await h.pressSave();
     assert(h.backend.config.subtitle_presets.length === 1, 'Cancelling the delete keeps the style');
   }
   {
-    // Unsaved reminder: only a saved style can differ from what is stored (the live theme auto-saves)
+    // Unsaved chip: any Style edit, saved-style change or built-in pick differs from the saved config until Save
     const h = await loadAppHarness({ ...styleBaseConfig, subtitle_style: 'karaoke', subtitle_presets: [{ name: 'green', style: 'neon', tokens: { '--sub-color': '#00ff00' } }] });
     h.el('modal-container').hidden = true;
     const chipHidden = () => h.el('chip-sub-style-unsaved').hidden;
@@ -2039,40 +1932,112 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     const choose = async (value) => { h.el('select-subtitle-style').value = value; h.el('select-subtitle-style').dispatch('change'); await h.runTimers(); };
     assert(chipHidden() === true && h.app.styleChangesUnsaved() === false, 'No unsaved chip on load');
     await edit('input-sub-color', '#123456');
-    assert(chipHidden() === true, 'Edits on a built-in style auto-save, so there is no unsaved chip');
-    await choose('preset:green');
-    assert(chipHidden() === true, 'Choosing a saved style shows no unsaved chip');
-    await edit('input-sub-color', '#ff0000');
-    assert(chipHidden() === false && h.app.styleChangesUnsaved() === true, 'Editing a saved style shows the unsaved chip');
-    await edit('input-sub-color', '#00ff00');
+    assert(chipHidden() === false && h.app.styleChangesUnsaved() === true && h.styleSaves().length === 0, 'Edits on a built-in style show the unsaved chip and send nothing');
+    await edit('input-sub-color', '#ffffff');
     assert(chipHidden() === true, 'Putting the value back hides the unsaved chip');
+    await choose('preset:green');
+    assert(chipHidden() === false, 'Choosing a saved style is an unsaved change until Save');
+    await h.pressSave();
+    assert(chipHidden() === true && h.backend.config.subtitle_theme['--sub-color'] === '#00ff00', 'Save sends the chosen saved style and clears the chip');
     await edit('input-sub-color', '#ff0000');
     await choose('bold');
-    assert(chipHidden() === true, 'Switching to a built-in style hides the unsaved chip');
+    assert(chipHidden() === false, 'Switching to a built-in style keeps the change unsaved');
+    await h.pressSave();
+    assert(chipHidden() === true && h.backend.config.subtitle_style === 'bold', 'Save sends the built-in style');
+  }
+  {
+    // T18: every editable tab (Home, Subtitles, Style, Advanced) has its own unsaved chip and one Save/Discard prompt; Style saves manually
+    const h = await loadAppHarness(styleBaseConfig);
+    h.el('modal-container').hidden = true;
+    const modalOpen = () => h.el('modal-container').hidden === false;
+    const chipIds = { 'tab-setup': 'chip-setup-unsaved', 'tab-subtitles': 'chip-subtitles-unsaved', 'tab-style': 'chip-sub-style-unsaved', 'tab-advanced': 'chip-adv-unsaved' };
+    const shown = () => Object.entries(chipIds).filter(([, id]) => h.el(id).hidden === false).map(([tab]) => tab).join(',');
+    const saveCalls = () => h.backend.calls.filter((call) => call.cmd === 'save_config' || call.cmd === 'save_subtitle_style').length;
+    const edit = async (id, value, type = 'input') => { h.el(id).value = value; h.el(id).dispatch(type); await h.runTimers(); };
+    assert(shown() === '', 'No tab shows an unsaved chip on load');
 
-    // Leaving the tab: Save keeps the edits in the saved style; Discard restores it
-    await choose('preset:green');
-    await edit('input-sub-color', '#ff0000');
-    const leave = h.app.confirmLeaveStyleTab();
+    // Subtitles: only its own fields count; Discard restores them without saving
+    await edit('select-display-mode', 'ribbon', 'change');
+    assert(shown() === 'tab-subtitles', `Editing a Subtitles field shows only the Subtitles chip (shown: ${shown()})`);
+    let leave = h.app.confirmLeaveTab('tab-subtitles');
     await h.settle();
-    assert(h.el('modal-container').hidden === false && h.el('modal-title').textContent === t('sub_unsaved_title') && h.el('modal-message').textContent.includes('green')
-      && h.el('modal-btn-confirm').textContent === t('btn_sub_unsaved_save') && h.el('modal-btn-cancel').textContent === t('btn_sub_unsaved_discard'),
-    'Leaving the Style tab with unsaved changes offers Save or Discard');
+    assert(modalOpen() && h.el('modal-title').textContent === t('unsaved_title') && h.el('modal-message').textContent === t('unsaved_message')
+      && h.el('modal-btn-confirm').textContent === t('btn_unsaved_save') && h.el('modal-btn-cancel').textContent === t('btn_unsaved_discard'),
+    'Leaving Subtitles with an edit asks Save or Discard with the generic wording');
+    h.cancelModal();
+    assert(await leave === true && h.el('select-display-mode').value === 'adaptive' && shown() === '' && saveCalls() === 0,
+      'Discard restores the Subtitles controls from the saved config and saves nothing');
+    await edit('slider-min-duration', 8);
+    assert(shown() === 'tab-subtitles', 'Editing the minimum time on screen shows the Subtitles chip');
+    await edit('slider-min-duration', 5);
+    assert(shown() === '', 'Putting the value back clears the chip');
+    await edit('slider-reading-cps', 25);
+    assert(shown() === 'tab-subtitles', 'Editing the reading speed shows the Subtitles chip');
+    await edit('slider-reading-cps', 15);
+    await edit('select-display-mode', 'ribbon', 'change');
+    leave = h.app.confirmLeaveTab('tab-subtitles');
+    await h.settle();
     await h.confirmModal();
-    assert(await leave === true, 'Save lets the user leave');
-    await h.runTimers();
-    assert(h.backend.config.subtitle_presets[0].tokens['--sub-color'] === '#ff0000' && chipHidden() === true, 'Save stores the edits in the saved style and hides the chip');
-    await edit('input-sub-color', '#0000ff');
-    const discard = h.app.confirmLeaveStyleTab();
+    assert(await leave === true && h.backend.config.subtitle_display_mode === 'ribbon' && shown() === '', 'Save writes the Subtitles edit and clears the chip');
+    h.el('modal-container').hidden = true;
+    assert(await h.app.confirmLeaveTab('tab-subtitles') === true && !modalOpen(), 'With nothing unsaved, leaving does not ask');
+
+    // Home: spoken language
+    await edit('select-asr-lang', 'en', 'change');
+    assert(shown() === 'tab-setup', `Editing a Home field shows only the Home chip (shown: ${shown()})`);
+    leave = h.app.confirmLeaveTab('tab-setup');
     await h.settle();
     h.cancelModal();
-    assert(await discard === true, 'Discard lets the user leave');
-    await h.runTimers();
-    assert(h.el('input-sub-color').value === '#ff0000' && h.backend.config.subtitle_theme['--sub-color'] === '#ff0000' && chipHidden() === true
-      && h.backend.config.subtitle_presets[0].tokens['--sub-color'] === '#ff0000',
-    'Discard restores the saved style on screen and in the live theme');
+    assert(await leave === true && h.el('select-asr-lang').value === 'es' && shown() === '', 'Discard restores the Home controls');
+
+    // Style: manual save. Edits change only the preview; nothing is sent until Save
+    const before = saveCalls();
+    await edit('input-sub-color', '#ff0000');
+    assert(saveCalls() === before && h.styleSaves().length === 0 && shown() === 'tab-style', 'A Style edit sends nothing to the backend and shows the Style chip');
+    h.el('btn-save-config').click();
+    await h.settle();
+    assert(h.backend.config.subtitle_theme['--sub-color'] === '#ff0000' && h.styleSaves().length === 1 && shown() === '', 'The footer Save sends the Style fields and clears the chip');
+    await edit('input-sub-color', '#00ff00');
+    leave = h.app.confirmLeaveTab('tab-style');
+    await h.settle();
+    assert(modalOpen() && h.el('modal-title').textContent === t('unsaved_title'), 'Leaving Style with an edit opens the same prompt');
+    h.cancelModal();
+    assert(await leave === true && h.el('input-sub-color').value === '#ff0000' && shown() === '' && h.backend.config.subtitle_theme['--sub-color'] === '#ff0000',
+      'Discard restores the saved Style');
+    await edit('input-sub-color', '#0000ff');
+    h.backend.failStyleSaves = 1;
+    leave = h.app.confirmLeaveTab('tab-style');
+    await h.settle();
+    await h.confirmModal();
+    assert(await leave === false && shown() === 'tab-style', 'A failed Save keeps the user on the Style tab with the edit kept');
     h.el('modal-container').hidden = true;
-    assert(await h.app.confirmLeaveStyleTab() === true && h.el('modal-container').hidden === true, 'With nothing unsaved, leaving does not ask');
+
+    // Close guard: one prompt for an unsaved Style tab
+    const event = { prevented: false, preventDefault() { this.prevented = true; } };
+    const pending = h.backend.closeHandler(event);
+    await h.settle();
+    assert(event.prevented && modalOpen() && h.el('modal-title').textContent === t('unsaved_title'), 'Closing with an unsaved Style tab asks Save or Discard');
+    h.cancelModal();
+    await pending;
+    assert(h.backend.closeCount === 1 && !modalOpen() && h.el('input-sub-color').value === '#ff0000', 'One prompt: Discard restores Style and lets the window close');
+  }
+  {
+    // T18: external config changes keep unsaved Style edits; saved styles are part of the manual save
+    const h = await loadAppHarness(styleBaseConfig);
+    h.el('input-sub-color').value = '#ff0000';
+    h.el('input-sub-color').dispatch('input');
+    await h.emit('config_changed', { config: { ...styleBaseConfig, ws_port: 9100 }, changed_keys: ['ws_port'], restart_required: false });
+    assert(h.el('input-sub-color').value === '#ff0000' && h.el('chip-sub-style-unsaved').hidden === false, 'An external update keeps the unsaved Style edit and its chip');
+    h.el('input-sub-preset-name').value = 'mine';
+    h.el('btn-sub-preset-save').click();
+    await h.confirmModal();
+    await h.runTimers();
+    assert(!h.backend.config.subtitle_presets.some((preset) => preset.name === 'mine') && h.app.currentConfig.subtitle_presets.some((preset) => preset.name === 'mine'),
+      'A new saved style stays in the app until Save');
+    h.el('btn-save-config').click();
+    await h.settle();
+    assert(h.backend.config.subtitle_presets.some((preset) => preset.name === 'mine') && h.el('chip-sub-style-unsaved').hidden === true,
+      'Save writes the saved style and the edited theme together');
   }
   {
     // Tab navigation can veto leaving a tab; the close guard shares the same check
@@ -2091,10 +2056,6 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     await tabs[1].handlers.click();
     await new Promise((resolve) => setImmediate(resolve));
     assert(tabs[1].attributes['aria-selected'] === 'true' && panes[1].hidden === false, 'canLeave allowing the move switches tabs');
-    const appSource = fs.readFileSync(path.join(__dirname, 'src', 'app.js'), 'utf8');
-    assert(/bindTabNavigation\(document\.querySelector\('\.tab-nav'\), \{[^}]*?canLeave:/.test(appSource)
-      && /onCloseRequested[\s\S]{0,500}styleChangesUnsaved\(\)/.test(appSource),
-    'The tab bar and the window close guard both check unsaved style changes');
   }
   {
     // Header version badge: version, label and chevron in one About button
@@ -2152,8 +2113,8 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     const css = fs.readFileSync(path.join(__dirname, 'src', 'styles.css'), 'utf8');
     assert(/\.adv-card/.test(css) && /\.badge-restart/.test(css), 'Advanced cards and restart badge have CSS rules');
     const keys = ['title_adv_engine', 'title_adv_voice', 'title_adv_subtitles', 'title_adv_vocab', 'title_adv_network', 'title_adv_updates', 'badge_restart',
-      'adv_unsaved', 'tab_reset_title', 'tab_reset_message', 'tab_reset_confirm', 'tab_reset_done',
-      'adv_unsaved_title', 'adv_unsaved_message', 'btn_adv_unsaved_save', 'btn_adv_unsaved_discard'];
+      'unsaved_chip', 'tab_reset_title', 'tab_reset_message', 'tab_reset_confirm', 'tab_reset_done',
+      'unsaved_title', 'unsaved_message', 'btn_unsaved_save', 'btn_unsaved_discard'];
     const missing = keys.filter((key) => !i18nModule.TRANSLATIONS.es?.[key] || !i18nModule.TRANSLATIONS.en?.[key]);
     assert(missing.length === 0, `U6 strings exist in es and en (missing: ${missing.join(', ') || 'none'})`);
     const defaults = runtimeSettings.advancedDefaults(8);
@@ -2192,7 +2153,7 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     const emitted = new Set([
       ...[...src('src-tauri', 'src', 'commands.rs').matchAll(/phase: "([a-z_]+)"\.to_string\(\)/g)].map((m) => m[1]),
       ...[...src('..', 'crates', 'liveaudio-asr-worker', 'src', 'download.rs').matchAll(/progress_cb\(\s*"([a-z_]+)"/g)].map((m) => m[1]),
-      ...[...src('src', 'app.js').matchAll(/setRuntimeSetupProgress\(\{ phase: '([a-z_]+)'/g)].map((m) => m[1]),
+      ...[...readAppSources().matchAll(/setRuntimeSetupProgress\(\{ phase: '([a-z_]+)'/g)].map((m) => m[1]),
     ]);
     const missing = [...emitted].filter((phase) => !runtimeSettings.SETUP_PHASE_KEYS[phase]);
     assert(emitted.size >= 5 && missing.length === 0, `every emitted setup phase is mapped (emitted: ${[...emitted].join(', ')}; missing: ${missing.join(', ') || 'none'})`);
@@ -2209,7 +2170,7 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     await h.settle();
     assert(h.el('slider-cpu-threads').value == 3 && h.el('val-cpu-threads').textContent == 3 && h.el('slider-cpu-threads').disabled === true,
       'Automatic shows the backend automatic thread count in the disabled slider');
-    assert(h.app.advancedChangesUnsaved() === false, 'Automatic does not turn the displayed value into an unsaved change');
+    assert(h.app.tabChangesUnsaved('tab-advanced') === false, 'Automatic does not turn the displayed value into an unsaved change');
     h.el('check-cpu-threads-auto').checked = false;
     h.el('check-cpu-threads-auto').dispatch('change');
     assert(h.el('slider-cpu-threads').value == 4 && h.el('val-cpu-threads').textContent == 4 && h.el('slider-cpu-threads').disabled === false,
@@ -2218,15 +2179,32 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     setLanguage('es');
   }
   {
+    // Clearing the live feed asks first; cancel keeps it, confirm clears it
+    const h = await loadAppHarness({ ...styleBaseConfig });
+    h.el('modal-container').hidden = true;
+    h.el('feed-count-badge').textContent = '5';
+    h.el('btn-clear-feed').click();
+    await h.settle();
+    assert(h.el('modal-container').hidden === false && h.el('modal-title').textContent === t('feed_clear_title'),
+      'Clear feed asks for confirmation first');
+    h.cancelModal();
+    await h.settle();
+    assert(h.el('feed-count-badge').textContent === '5', 'Cancelling the clear keeps the feed');
+    h.el('btn-clear-feed').click();
+    await h.settle();
+    await h.confirmModal();
+    assert(h.el('feed-count-badge').textContent === '0', 'Confirming the clear empties the feed');
+  }
+  {
     const base = { ...styleBaseConfig, rnnoise_enabled: true, ws_port: 9000, silence_timeout: 1.5, mcp_style_enabled: true, mcp_system_enabled: true, subtitle_style: 'neon', subtitle_theme: { '--sub-color': '#123456' } };
     const h = await loadAppHarness(base);
     h.el('modal-container').hidden = true;
     const modalOpen = () => h.el('modal-container').hidden === false;
     const edit = async (id, value) => { h.el(id).value = value; h.el(id).dispatch('input'); await h.settle(); };
     const writes = () => h.backend.calls.filter((c) => c.cmd === 'save_config' || c.cmd === 'reset_config_defaults').length;
-    assert(h.el('chip-adv-unsaved').hidden === true && h.app.advancedChangesUnsaved() === false, 'No Advanced unsaved chip on load');
+    assert(h.el('chip-adv-unsaved').hidden === true && h.app.tabChangesUnsaved('tab-advanced') === false, 'No Advanced unsaved chip on load');
     await edit('slider-vad-pad', '300');
-    assert(h.el('chip-adv-unsaved').hidden === false && h.app.advancedChangesUnsaved() === true, 'Editing an Advanced control shows the unsaved chip');
+    assert(h.el('chip-adv-unsaved').hidden === false && h.app.tabChangesUnsaved('tab-advanced') === true, 'Editing an Advanced control shows the unsaved chip');
     await edit('slider-vad-pad', '200');
     assert(h.el('chip-adv-unsaved').hidden === true, 'Putting the value back hides the chip');
 
@@ -2253,31 +2231,28 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
       'The reset writes nothing by itself and leaves the saved styles alone');
 
     // Leaving the tab: Save writes, Discard restores
-    const leave = h.app.confirmLeaveAdvancedTab();
+    const leave = h.app.confirmLeaveTab('tab-advanced');
     await h.settle();
-    assert(modalOpen() && h.el('modal-title').textContent === t('adv_unsaved_title')
-      && h.el('modal-btn-confirm').textContent === t('btn_adv_unsaved_save') && h.el('modal-btn-cancel').textContent === t('btn_adv_unsaved_discard'),
+    assert(modalOpen() && h.el('modal-title').textContent === t('unsaved_title')
+      && h.el('modal-btn-confirm').textContent === t('btn_unsaved_save') && h.el('modal-btn-cancel').textContent === t('btn_unsaved_discard'),
     'Leaving the Advanced tab with unsaved changes offers Save or Discard');
     await h.confirmModal();
     assert(await leave === true && h.backend.config.ws_port === 8765 && h.backend.config.rnnoise_enabled === false && h.el('chip-adv-unsaved').hidden === true
       && h.backend.config.subtitle_theme['--sub-color'] === '#123456',
     'Save stores the Advanced changes, hides the chip and keeps the styles');
     await edit('input-ws-port', '9100');
-    const discard = h.app.confirmLeaveAdvancedTab();
+    const discard = h.app.confirmLeaveTab('tab-advanced');
     await h.settle();
     h.cancelModal();
     assert(await discard === true && h.el('input-ws-port').value == 8765 && h.el('chip-adv-unsaved').hidden === true && h.backend.config.ws_port === 8765,
       'Discard restores the saved Advanced values without saving');
     h.el('modal-container').hidden = true;
-    assert(await h.app.confirmLeaveAdvancedTab() === true && h.el('modal-container').hidden === true, 'With nothing unsaved, leaving does not ask');
-    const appSource = fs.readFileSync(path.join(__dirname, 'src', 'app.js'), 'utf8');
-    assert(/canLeave:[\s\S]{0,300}tab-advanced-tab[\s\S]{0,100}confirmLeaveAdvancedTab/.test(appSource) && /onCloseRequested[\s\S]{0,700}advancedChangesUnsaved\(\)/.test(appSource),
-      'The tab bar and the window close guard both check unsaved Advanced changes');
+    assert(await h.app.confirmLeaveTab('tab-advanced') === true && h.el('modal-container').hidden === true, 'With nothing unsaved, leaving does not ask');
   }
 
   // Footer Reset is limited to the active tab
   {
-    const base = { ...styleBaseConfig, language: 'en', subtitle_display_mode: 'ribbon', subtitle_ribbon_max_lines: 5, continuous_session: false,
+    const base = { ...styleBaseConfig, language: 'en', subtitle_display_mode: 'ribbon', subtitle_ribbon_max_lines: 5, subtitle_ribbon_order: 'newest_bottom', subtitle_reading_cps: 25, subtitle_min_duration_sec: 3, subtitle_max_duration_sec: 20, continuous_session: false,
       save_transcript_enabled: false, save_vtt_enabled: false, ws_port: 9000, subtitle_style: 'neon', subtitle_theme: { '--sub-color': '#123456' } };
     const h = await loadAppHarness(base);
     h.el('modal-container').hidden = true;
@@ -2295,13 +2270,15 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     h.app.setActiveTab('tab-subtitles');
     assert(h.el('btn-reset-config').hidden === false, 'Subtitles shows the footer Reset');
     await reset();
-    assert(modalOpen() && h.el('modal-title').textContent.includes(t('tab_subtitles')) && h.el('modal-message').textContent.includes(t('lbl_ribbon_lines')),
+    assert(modalOpen() && h.el('modal-title').textContent.includes(t('tab_subtitles')) && h.el('modal-message').textContent.includes(t('lbl_ribbon_lines')) && h.el('modal-message').textContent.includes(t('lbl_ribbon_order'))
+      && ['lbl_reading_cps', 'lbl_min_duration', 'lbl_max_duration'].every((key) => h.el('modal-message').textContent.includes(t(key))),
       'The panel is titled with the tab and lists its settings');
     h.cancelModal(); await h.settle();
-    assert(h.el('select-display-mode').value === 'ribbon', 'Cancel changes nothing');
+    assert(h.el('select-display-mode').value === 'ribbon' && h.el('select-ribbon-order').value === 'newest_bottom', 'Cancel changes nothing');
     await reset(); await h.confirmModal();
     assert(h.el('select-display-mode').value === 'adaptive' && h.el('slider-ribbon-lines').value === 3 && h.el('val-ribbon-lines').textContent === 3
-      && h.el('check-continuous').checked === false && h.el('input-ws-port').value == 9000,
+      && h.el('select-ribbon-order').value === 'newest_top' && h.el('slider-reading-cps').value === 15 && h.el('val-reading-cps').textContent === 15
+      && h.el('slider-min-duration').value === 5 && h.el('slider-max-duration').value === 15 && h.el('check-continuous').checked === false && h.el('input-ws-port').value == 9000,
     'Subtitles reset puts only its own controls back (Files and Advanced untouched)');
     h.app.setActiveTab('tab-files');
     await reset(); await h.confirmModal();
@@ -2325,7 +2302,6 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
   assert(htmlContent.includes('id="btn-check-now"'), '#btn-check-now button exists');
   assert(htmlContent.includes('id="badge-header-update"'), '#badge-header-update pill exists in header');
   assert(/\.badge-header-update\[hidden\]\s*\{\s*display:\s*none/.test(cssContent), 'hidden update pill is not shown (display override)');
-  assert(appSource.includes("t('update_pill').replace('{version}'"), 'update pill text is localized Update vX');
   assert(htmlContent.includes('id="card-release-notes"'), '#card-release-notes panel exists');
   assert(htmlContent.includes('id="btn-install-now"'), '#btn-install-now button exists');
   assert(htmlContent.includes('id="btn-install-on-close"'), '#btn-install-on-close button exists');
@@ -2370,11 +2346,6 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     'English auto update hint contains privacy disclosure and 24h cadence');
 
   // App.js IPC and event wiring
-  assert(appSource.includes("invoke('check_for_updates'"), 'check_for_updates IPC command invoked');
-  assert(appSource.includes("invoke('install_update_now'"), 'install_update_now IPC command invoked');
-  assert(appSource.includes("invoke('set_install_on_close'"), 'set_install_on_close IPC command invoked');
-  assert(appSource.includes("invoke('get_updater_status'"), 'get_updater_status IPC command invoked');
-  assert(appSource.includes("listen('update-available'"), 'update-available event listener registered');
 
 
   // 17. Honest Active Hardware & Fallback Verification
@@ -2395,13 +2366,9 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
   // 18. Auto-Activation of Live Subtitle Visualizer Feed
   console.log('\n--- Verifying Live Subtitle Visualizer Auto-Activation ---');
   assert(cssContent.includes('#card-subtitles-feed.feed-active'), '#card-subtitles-feed.feed-active CSS rule exists');
-  assert(appSource.includes("const isFeedLive = Boolean(status.is_running || status.monitor_mode || (monitorFeed && monitorFeed.socket));"),
-    'Feed active state auto-activates when service is running or in monitor mode');
 
   // 19. Blank runtime_setup_progress text suppression
   console.log('\n--- Verifying Blank Setup Progress Suppression ---');
-  assert(appSource.includes("const cleanText = (text || '').trim(); if (!cleanText) return;"),
-    'Blank runtime_setup_progress text is suppressed from logger output');
 
   // 20. H5g: transcription engine selector, GPU status and opt-in NVIDIA runtime download
   console.log('\n--- Verifying Engine Selector and NVIDIA Runtime Opt-in ---');
@@ -2409,9 +2376,6 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
   assert(/<select id="select-asr-backend"[^>]*>\s*<option value="auto"[^>]*>[\s\S]*?<option value="ort"[^>]*>[\s\S]*?<option value="ct2_cuda"[^>]*>[\s\S]*?<\/select>/.test(advancedPaneH5)
     && (advancedPaneH5.match(/<select id="select-asr-backend"[\s\S]*?<\/select>/)[0].match(/<option /g) || []).length === 3,
   'Advanced tab has the engine select with auto, ort and ct2_cuda options');
-  assert(appSource.includes("elements.selectAsrBackend.value = config.asr_backend || 'auto'")
-    && appSource.includes('cfg.asr_backend = elements.selectAsrBackend.value'),
-  'Engine select loads from and saves to asr_backend');
   for (const key of ['lbl_asr_backend', 'hint_asr_backend', 'opt_asr_backend_auto', 'opt_asr_backend_ort', 'opt_asr_backend_ct2',
     'lbl_gpu_status', 'btn_nvidia_enable', 'btn_nvidia_dismiss', 'btn_nvidia_cancel', 'btn_nvidia_enable_link', 'btn_nvidia_restart',
     'btn_nvidia_retry', 'btn_nvidia_error_details', 'nvidia_card_title', 'nvidia_card_benefit', 'nvidia_card_size', 'nvidia_card_installing',
@@ -2449,17 +2413,7 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     && htmlContent.includes('id="btn-nvidia-dismiss"') && htmlContent.includes('id="gpu-status-text"')
     && htmlContent.includes('id="modal-links"'),
   'NVIDIA offer card, progress, cancel, dismiss, GPU status and modal links exist');
-  assert(jsContent.includes("listen('nvidia_runtime_progress'"), 'App listens for nvidia_runtime_progress');
-  assert((jsContent.match(/invoke\('install_nvidia_runtime'\)/g) || []).length === 1
-    && /const accepted = await showConfirmModal\(\{[\s\S]*?links:[\s\S]*?\}\);\s*if \(!accepted\) return;[\s\S]*?invoke\('install_nvidia_runtime'\)/.test(jsContent),
-  'NVIDIA install is invoked once and only after the license confirmation is accepted');
-  assert(/btnNvidiaCancel\.addEventListener\('click'[\s\S]*?invoke\('cancel_nvidia_runtime_install'\)/.test(jsContent),
-    'Cancel button calls cancel_nvidia_runtime_install');
-  assert(/try \{[^}]*localStorage\.setItem\(NVIDIA_DISMISS_KEY/.test(jsContent) && /try \{[^}]*localStorage\.getItem\(NVIDIA_DISMISS_KEY/.test(jsContent),
-    'Banner dismissal is stored per viewer in guarded localStorage');
-  assert(jsContent.includes("invoke('get_gpu_backend_status')") && jsContent.includes('active_backend'),
-    'GPU status is loaded from the backend and shows the active backend');
-  assert(jsContent.includes("invoke('open_nvidia_license_url', { url })"),
+  assert(modalsSource.includes("invoke('open_nvidia_license_url', { url })"),
     'License links open through the native allow-listed command');
   assert(/pub async fn open_nvidia_license_url\(url: String\)/.test(nativeCommands)
     && nativeCommands.includes('license_urls().contains')
@@ -2474,11 +2428,11 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     && (i18nContent.match(/\bnvidia_license_cudnn: 'Licencia de cuDNN'/g) || []).length === 1
     && (i18nContent.match(/\bnvidia_license_cudnn: 'cuDNN license'/g) || []).length === 1,
   'NVIDIA license link labels are localized in Spanish and English');
-  assert(/function licenseLinkLabel\(url\) \{[\s\S]*?url\.includes\('libcublas'\)[\s\S]*?t\('nvidia_license_cublas'\)[\s\S]*?url\.includes\('cudnn'\)[\s\S]*?t\('nvidia_license_cudnn'\)[\s\S]*?new URL\(url\)\.hostname/.test(jsContent),
+  assert(/function licenseLinkLabel\(url\) \{[\s\S]*?url\.includes\('libcublas'\)[\s\S]*?t\('nvidia_license_cublas'\)[\s\S]*?url\.includes\('cudnn'\)[\s\S]*?t\('nvidia_license_cudnn'\)[\s\S]*?new URL\(url\)\.hostname/.test(modalsSource),
   'License label is derived from the URL (cuBLAS, cuDNN) with a hostname fallback');
-  assert(jsContent.includes('a.textContent = licenseLinkLabel(url);') && !jsContent.includes('a.textContent = url;'),
+  assert(modalsSource.includes('a.textContent = licenseLinkLabel(url);') && !modalsSource.includes('a.textContent = url;'),
   'License links show a short label instead of the raw URL as link text');
-  assert(jsContent.includes('a.title = url;') && jsContent.includes("a.className = 'modal-license-link';"),
+  assert(modalsSource.includes('a.title = url;') && modalsSource.includes("a.className = 'modal-license-link';"),
   'License links expose the full URL as a title tooltip and use the modal-license-link class');
   assert(htmlContent.includes('<div id="modal-links" class="modal-links" hidden></div>'),
   'Modal links container uses the dedicated modal-links class');
@@ -2509,16 +2463,8 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
   'Advanced engine section reads top-down: status summary, engine select, then technical details');
   assert(/<details id="engine-technical-details"[^>]*>\s*<summary[^>]*data-i18n="engine_technical_details"[^>]*>[\s\S]*?id="gpu-status-text"[\s\S]*?<\/details>/.test(advancedPane),
     'Raw GPU, driver, runtime and engine data sit inside a collapsed technical details element');
-  assert(/function renderNvidiaCard\(\) \{[\s\S]*?nvidiaOfferVisible\(gpuStatus, nvidiaOfferDismissed\(\)\)/.test(jsContent)
-    && /function renderEngineSummary\(\) \{[\s\S]*?engineKind\(gpuStatus, live\)/.test(jsContent),
-  'The home card is gated by nvidiaOfferVisible and the Advanced summary reads the shared engine kind');
-  assert(/btnNvidiaAdvanced\.addEventListener\('click', \(\) => \{\s*elements\.tabSetupTab\.click\(\);\s*startNvidiaInstall\(\);/.test(jsContent)
-    && /btnNvidiaRestart\.addEventListener\('click', restartServiceAfterNvidia\)/.test(jsContent)
-    && /async function restartServiceAfterNvidia\(\) \{[\s\S]*?invoke\('restart_service'\)/.test(jsContent),
-  'The Advanced link opens the home card and runs the same install; the success restart reuses restart_service');
-  assert(nativeCommands.includes('downloaded_bytes') && nativeCommands.includes('total_bytes')
-    && jsContent.includes('p.downloaded_bytes') && jsContent.includes('p.total_bytes'),
-  'NVIDIA install progress carries download byte counts for the MB readout');
+  assert(nativeCommands.includes('downloaded_bytes') && nativeCommands.includes('total_bytes'),
+    'NVIDIA install progress events carry download byte counts for the MB readout (the panel behavior is tested separately)');
   assert(!/\b(nvidia_offer_text|nvidia_install_done|nvidia_install_failed):/.test(i18nContent),
     'Copy replaced by the home card is removed from both languages');
 
@@ -2707,8 +2653,6 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
       && runtimeSettings.nvidiaInstallConfig({ asr_backend: 'ct2_cuda', device: 'cpu' }).asr_backend === 'ct2_cuda'
       && runtimeSettings.nvidiaInstallConfig({ asr_backend: 'auto', device: 'cpu' }).device === 'cuda',
     'Install config keeps ct2_cuda, upgrades others to auto, and skips an explicit ort');
-    assert(/loadObsOverlayInfo\(\);\s*refreshGpuStatus\(\);\s*updateStatusUI\(currentStatus\);/.test(jsContent),
-      'Saving settings refreshes the engine status so the pre-start text follows device and backend');
   }
 
   // About / support / usage statistics
@@ -2935,7 +2879,6 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
     assert(/id="status-opencohost-language"[^>]*role="status"[^>]*hidden/.test(htmlContent)
       && htmlContent.includes('aria-describedby="hint-follow-opencohost-language status-opencohost-language"'),
     'Home tab has a hidden live status line for the OpenCohost language, described by the slider');
-    assert(appSource.includes("invoke('opencohost_language_status')"), 'app.js asks the backend for the OpenCohost language status');
 
     const oc = await loadAppHarness(styleBaseConfig, { opencohost: { state: 'detected', language: 'es', path: '/data/locale.json' } });
     const toggle = oc.el('check-follow-opencohost-language');
@@ -3096,6 +3039,478 @@ return { sanitizeThemeTokens, applyTheme };`)(fakeDocument);
       && amdH.el('asr-backend-ct2').disabled === true
       && amdH.el('select-asr-backend').value === 'auto',
     'Non-NVIDIA GPU keeps GPU compute enabled while disabling the NVIDIA CUDA backend option');
+  }
+
+  // T7-T11: unused backend command, Ribbon Order gating, event log copy, cleanups
+  {
+    const rustSrc = (f) => fs.readFileSync(path.join(__dirname, 'src-tauri', 'src', f), 'utf8');
+    assert(!rustSrc('commands.rs').includes('send_test_subtitle') && !rustSrc('lib.rs').includes('send_test_subtitle')
+      && !rustSrc('tests.rs').includes('test_subtitle_wire_message'), 'The unused send_test_subtitle command and its test helper are gone');
+
+    setLanguage('es');
+    const cfg = { ...styleBaseConfig, subtitle_display_mode: 'adaptive', subtitle_ribbon_order: 'newest_bottom' };
+    const h = await loadAppHarness(cfg);
+    await h.settle();
+    const order = h.el('select-ribbon-order');
+    const group = h.el('group-ribbon-order');
+    assert(order.disabled === true && order.title === t('title_ribbon_order_disabled') && group.title === t('title_ribbon_order_disabled'),
+      'Ribbon Order is disabled with a tooltip (on the control and its row) unless the display mode is Ribbon');
+    h.el('select-display-mode').value = 'ribbon';
+    h.el('select-display-mode').dispatch('change');
+    assert(order.disabled === false && order.title === '' && group.title === '', 'Choosing Ribbon enables Ribbon Order and clears the tooltip');
+    h.el('select-display-mode').value = 'single';
+    h.el('select-display-mode').dispatch('change');
+    assert(order.disabled === true && order.value === 'newest_bottom', 'Leaving Ribbon disables the control but keeps its saved value');
+    h.el('btn-save-config').click();
+    await h.settle();
+    assert(h.backend.calls.filter((c) => c.cmd === 'save_config').pop()?.args.config.subtitle_ribbon_order === 'newest_bottom',
+      'A disabled Ribbon Order is still saved');
+    h.app.setActiveTab('tab-subtitles');
+    h.el('select-display-mode').value = 'ribbon';
+    h.el('select-display-mode').dispatch('change');
+    h.el('modal-container').hidden = true;
+    h.el('btn-reset-config').click();
+    await h.settle();
+    await h.confirmModal();
+    assert(h.el('select-display-mode').value === 'adaptive' && order.disabled === true && order.title !== '', 'Reset re-applies the Ribbon Order gating');
+    const ribbonH = await loadAppHarness({ ...cfg, subtitle_display_mode: 'ribbon' });
+    await ribbonH.settle();
+    assert(ribbonH.el('select-ribbon-order').disabled === false && ribbonH.el('select-ribbon-order').title === '', 'populateForm enables Ribbon Order for a Ribbon config');
+    for (const lang of ['es', 'en']) {
+      setLanguage(lang);
+      assert(t('title_ribbon_order_disabled').length > 0 && t('logs_clear_title').length > 0 && t('logs_clear_message').length > 0 && t('logs_clear_confirm').length > 0
+        && t('title_logger_show').length > 0 && t('title_logger_hide').length > 0 && t('title_logger_clear').length > 0 && t('title_logger_copy').length > 0
+        && t('opt_default_suffix').length > 0 && t('toast_suggestion_loaded').includes('{lang}'), `Task keys exist in ${lang}`);
+    }
+    setLanguage('es');
+    assert(t('btn_restore') === 'Restaurar' && t('btn_maximize') === 'Maximizar', 'Spanish restore/maximize labels are plain');
+    setLanguage('en');
+    assert(t('btn_maximize') === 'Maximize', 'English maximize label is plain');
+    setLanguage('es');
+    for (const id of ['btn-toggle-logger', 'btn-clear-logs', 'btn-copy-logs']) {
+      assert(new RegExp(`id="${id}"[^>]*data-i18n-title="`).test(htmlContent), `${id} has an i18n title`);
+    }
+    const logs = await loadAppHarness({ ...styleBaseConfig });
+    logs.el('modal-container').hidden = true;
+    logs.el('btn-clear-logs').click();
+    await logs.settle();
+    assert(logs.el('modal-container').hidden === false && logs.el('modal-title').textContent === t('logs_clear_title'), 'Clear logs asks for confirmation first');
+    logs.cancelModal();
+    await logs.settle();
+    logs.el('btn-toggle-logger').click();
+    assert(logs.el('btn-toggle-logger').title === t('title_logger_hide'), 'Toggle title follows the expanded state');
+    logs.el('btn-toggle-logger').click();
+    assert(logs.el('btn-toggle-logger').title === t('title_logger_show'), 'Toggle title follows the collapsed state');
+  }
+
+  // T14: Parakeet (Recommended) profile, default for new installs
+  {
+    const modelValues = [...htmlContent.matchAll(/<option value="(parakeet \([^"]*)"/g)].map((m) => m[1]);
+    assert(/<select id="select-profile"[^>]*>\s*<option value="custom"[^>]*>[^<]*<\/option>\s*<option value="parakeet_recommended"/.test(htmlContent),
+      'parakeet_recommended is the first preset option in the profile select');
+    assert(ipcSource.includes("id: 'parakeet_recommended'") && modelValues.length === 1 && ipcSource.includes(`model_size: '${modelValues[0]}'`),
+      'The browser mock mirrors the parakeet preset with the exact model option value');
+    assert(!ipcSource.includes('Cuality') && !/label: 'Rápido'|label: 'Calidad'/.test(ipcSource), 'The mock presets are English and the typo is gone');
+    setLanguage('en');
+    assert(getProfilePresetData('parakeet_recommended', 'en').label === 'Parakeet (Recommended)', 'English parakeet preset label');
+    setLanguage('es');
+    assert(getProfilePresetData('parakeet_recommended', 'es').label === 'Parakeet (Recomendado)', 'Spanish parakeet preset label');
+    assert(getProfilePresetData('parakeet_recommended', 'es').description.length > 0 && getProfilePresetData('parakeet_recommended', 'en').samplePrompt.length > 0,
+      'The parakeet preset has descriptions and a sample prompt');
+    assert(appOnlySource.includes("config.selected_profile_id || 'parakeet_recommended'") && runtimeSettings.advancedDefaults(4).model_size.startsWith('parakeet'),
+      'Fresh configs fall back to the parakeet profile and Advanced defaults agree');
+    const noProfile = { ...styleBaseConfig };
+    delete noProfile.selected_profile_id;
+    delete noProfile.profile_mode;
+    const hp = await loadAppHarness(noProfile);
+    await hp.settle();
+    assert(hp.el('select-profile').value === 'parakeet_recommended', 'A config without a profile id shows the parakeet profile');
+  }
+
+  // 16. Behavior and contract tests for the modular frontend (replace source-text assertions on the old monolith)
+  console.log('\n--- Verifying Frontend Modules: contracts and behavior ---');
+  setLanguage('es');
+  {
+    // Contract: every Tauri command the frontend invokes (and every browser-mock command) is registered in Rust.
+    const registered = new Set([...nativeLib.matchAll(/commands::(\w+)/g)].map((m) => m[1]));
+    const sources = appSourceFiles().filter((file) => file !== 'modules/ipc.js')
+      .map((file) => fs.readFileSync(path.join(__dirname, 'src', file), 'utf8')).join('\n');
+    const invoked = new Set([...sources.matchAll(/\binvoke\(\s*'(\w+)'/g)].map((m) => m[1]));
+    const unregistered = [...invoked].filter((name) => !registered.has(name));
+    assert(invoked.size >= 25 && unregistered.length === 0,
+      `every command the frontend invokes is registered with Tauri (${invoked.size} invoked${unregistered.length ? `; missing: ${unregistered.join(', ')}` : ''})`);
+    const mockCommands = [...fs.readFileSync(path.join(__dirname, 'src', 'modules', 'ipc.js'), 'utf8').matchAll(/case '(\w+)':/g)].map((m) => m[1]);
+    assert(mockCommands.length > 0 && mockCommands.every((name) => registered.has(name)), 'the browser mock only implements commands that exist in Rust');
+  }
+  {
+    // Security: innerHTML is only ever fed static markup, whitelisted icons or i18n strings (everything else uses textContent).
+    const offenders = [];
+    for (const file of appSourceFiles()) {
+      const code = fs.readFileSync(path.join(__dirname, 'src', file), 'utf8');
+      for (const [, rhs] of code.matchAll(/\.innerHTML\s*=\s*(`[\s\S]*?`|'[^']*'|[^;]+);/g)) {
+        const expressions = rhs.startsWith('`') ? [...rhs.matchAll(/\$\{([^}]*)\}/g)].map((m) => m[1].trim()) : [];
+        const staticOnly = rhs === "''" || rhs.startsWith('MODAL_ICONS[') || (rhs.startsWith('`') && expressions.every((expr) => /^t\('[a-z_]+'\)$/.test(expr) || expr === 'label'));
+        if (!staticOnly) offenders.push(`${file}: ${rhs.slice(0, 50)}`);
+      }
+    }
+    assert(offenders.length === 0, `innerHTML only receives static markup, whitelisted icons or i18n strings${offenders.length ? `: ${offenders.join(' | ')}` : ''}`);
+  }
+  {
+    // Every setting that has a form control round-trips through populateForm and collectFormData.
+    const flagged = { ...styleBaseConfig, rnnoise_enabled: true, acoustic_events_enabled: true, context_prompt_enabled: false, blacklist_enabled: false,
+      follow_opencohost_language: true, live_partial_subtitles_enabled: true, mcp_style_enabled: true, mcp_system_enabled: true, check_updates_enabled: false,
+      subtitle_display_mode: 'ribbon', subtitle_ribbon_max_lines: 5, subtitle_ribbon_order: 'newest_bottom', asr_backend: 'ort',
+      subtitle_reading_cps: 25, subtitle_min_duration_sec: 3, subtitle_max_duration_sec: 20 };
+    const h = await loadAppHarness(flagged);
+    const out = h.app.collectFormData();
+    const drifted = Object.keys(flagged).filter((key) => ['language', 'extra', 'subtitle_theme', 'subtitle_presets'].indexOf(key) < 0
+      && JSON.stringify(out[key]) !== JSON.stringify(flagged[key]));
+    assert(drifted.length === 0 && !h.app.isFormDirty(),
+      `non-default settings survive populateForm -> collectFormData (drifted: ${drifted.join(', ') || 'none'})`);
+  }
+  {
+    // Close guard: idle closes freely; a running session, unsaved Advanced edits, a failed style save or an NVIDIA install ask first.
+    const closeEvent = () => { const event = { prevented: false, preventDefault() { event.prevented = true; } }; return event; };
+    const modalOpen = (h) => h.el('modal-container').hidden === false;
+    const running = { is_running: true, asr_state: 'listening', ws_port: 8765, ws_clients: 0 };
+    {
+      const h = await loadAppHarness(styleBaseConfig);
+      h.el('modal-container').hidden = true;
+      const event = closeEvent();
+      await h.backend.closeHandler(event);
+      assert(!event.prevented && !modalOpen(h), 'Closing an idle window is not intercepted');
+    }
+    {
+      const h = await loadAppHarness(styleBaseConfig);
+      h.el('modal-container').hidden = true;
+      await h.emit('service_status_changed', { ...running, monitor_mode: true });
+      const event = closeEvent();
+      await h.backend.closeHandler(event);
+      assert(!event.prevented, 'Monitor Mode (a service this window does not own) closes without a prompt');
+    }
+    {
+      const h = await loadAppHarness(styleBaseConfig);
+      h.el('modal-container').hidden = true;
+      await h.emit('service_status_changed', running);
+      const event = closeEvent();
+      const pending = h.backend.closeHandler(event);
+      await h.settle();
+      assert(event.prevented && modalOpen(h) && h.el('modal-title').textContent === t('close_confirm_title')
+        && h.el('modal-message').textContent === t('close_confirm_message'), 'Closing a window that owns a running session asks to stop first');
+      h.cancelModal();
+      await pending;
+      assert((h.backend.closeCount ?? 0) === 0, 'Cancel keeps the window open');
+      const second = h.backend.closeHandler(closeEvent());
+      await h.settle();
+      await h.confirmModal();
+      await second;
+      assert(h.backend.closeCount === 1, 'Confirm closes the window through the graceful close path, once');
+      h.el('modal-container').hidden = true;
+      const reentry = closeEvent();
+      await h.backend.closeHandler(reentry);
+      assert(!reentry.prevented && !modalOpen(h), 'The confirmed close re-enters without prompting again');
+    }
+    {
+      const h = await loadAppHarness(styleBaseConfig);
+      h.el('modal-container').hidden = true;
+      h.el('slider-vad-pad').value = '300';
+      h.el('slider-vad-pad').dispatch('input');
+      const event = closeEvent();
+      const pending = h.backend.closeHandler(event);
+      await h.settle();
+      assert(event.prevented && modalOpen(h) && h.el('modal-title').textContent === t('unsaved_title'), 'Unsaved Advanced edits are offered Save or Discard before the window closes');
+      h.cancelModal();
+      await pending;
+      assert(h.backend.closeCount === 1 && !h.app.tabChangesUnsaved('tab-advanced'), 'Discarding the Advanced edits lets the window close');
+    }
+    {
+      // A Style tab edit asks once; a Save that fails keeps the window open with the edit, so it is never lost
+      const h = await loadAppHarness(styleBaseConfig, { failStyleSaves: 1 });
+      h.el('modal-container').hidden = true;
+      h.el('input-sub-color').value = '#ff0000';
+      h.el('input-sub-color').dispatch('input');
+      await h.runTimers();
+      const event = closeEvent();
+      const pending = h.backend.closeHandler(event);
+      await h.settle();
+      assert(event.prevented && modalOpen(h) && h.el('modal-title').textContent === t('unsaved_title'),
+        'An unsaved Style edit asks Save or Discard before the window closes');
+      await h.confirmModal();
+      await pending;
+      assert((h.backend.closeCount ?? 0) === 0 && h.el('chip-sub-style-unsaved').hidden === false && h.el('input-sub-color').value === '#ff0000',
+        'A Save that failed keeps the window open with the Style edit still unsaved');
+    }
+    {
+      const h = await loadAppHarness(styleBaseConfig, { gpuStatus: rtxStatus, holdInstall: true });
+      h.el('modal-container').hidden = true;
+      h.el('btn-nvidia-enable').click();
+      await h.settle();
+      await h.confirmModal();
+      const event = closeEvent();
+      const pending = h.backend.closeHandler(event);
+      await h.settle();
+      assert(event.prevented && modalOpen(h) && h.el('modal-message').textContent === t('close_install_message'),
+        'Closing during an NVIDIA runtime install warns that exit cancels it');
+      h.cancelModal();
+      await pending;
+      h.backend.releaseInstall();
+      await h.settle();
+    }
+  }
+  {
+    // Config saves are serialized: a general save waits for a style save that is still in flight.
+    const h = await loadAppHarness(styleBaseConfig);
+    h.backend.holdStyleSaves = true;
+    h.el('input-sub-color').value = '#ff0000';
+    h.el('input-sub-color').dispatch('input');
+    await h.runTimers();
+    h.el('btn-save-config').click();
+    await h.settle();
+    const sentWhileHeld = h.backend.calls.some((call) => call.cmd === 'save_config');
+    h.backend.holdStyleSaves = false;
+    h.backend.release();
+    await h.settle();
+    const order = h.backend.calls.map((call) => call.cmd).filter((cmd) => cmd === 'save_subtitle_style' || cmd === 'save_config');
+    assert(!sentWhileHeld && order.join(',') === 'save_subtitle_style,save_config',
+      `the general save is queued behind the in-flight style save (order: ${order.join(',')})`);
+  }
+  {
+    // Status, setup progress and event wiring through the real handlers.
+    const h = await loadAppHarness(styleBaseConfig);
+    const logCount = () => h.el('logger-console').children.length;
+    await h.emit('service_status_changed', { is_running: false, asr_state: 'stopped', ws_port: 0, ws_clients: 0 });
+    await h.emit('service_status_changed', { is_running: true, asr_state: 'listening', ws_port: 8765, ws_clients: 2, vad_onset: true, model_size: 'parakeet (Multilingual)', device: 'cpu', effective_device: 'cpu', active_device: 'System Default' });
+    assert(h.el('pill-ws-text').textContent === `8765 · 2 ${t('ws_clients_suffix')}` && h.el('pill-vad-text').textContent === t('vad_speech')
+      && h.el('status-model').textContent === 'parakeet' && h.el('status-device').textContent === 'CPU'
+      && h.el('status-input').textContent === 'System Default',
+      'Details rows show port and clients, VAD, model, device and audio input as separate values');
+    await h.emit('service_status_changed', { is_running: false, asr_state: 'stopped', ws_port: 0, ws_clients: 0 });
+    assert(h.el('pill-ws-text').textContent === t('ws_off'), 'The WS row shows an off label instead of port 0 when OBS is disabled');
+    await h.emit('runtime_setup_progress', { phase: 'downloading', text: '(1/2) encoder.onnx', percent: 40 });
+    assert(h.el('runtime-setup-progress').hidden === false && h.el('runtime-setup-text').textContent === '(1/2) encoder.onnx' && h.el('btn-runtime-cancel').hidden === false,
+      'Model download progress reaches the setup progress UI with Cancel available');
+    await h.emit('runtime_setup_progress', { phase: 'starting_worker', text: 'raw' });
+    assert(h.el('runtime-setup-text').textContent === t('runtime_setup_worker_starting') && h.el('btn-runtime-cancel').hidden === false,
+      'The starting_worker phase uses the localized text and keeps Cancel enabled');
+    const logsBefore = logCount();
+    await h.emit('runtime_setup_progress', { phase: 'downloading', text: '   ', percent: 50 });
+    assert(logCount() === logsBefore, 'Blank setup progress text is suppressed from the event log');
+    await h.emit('runtime_setup_progress', { phase: 'ready', text: '', percent: null });
+    assert(h.el('runtime-setup-progress').hidden === true, 'A ready setup phase hides the progress UI');
+    h.el('btn-runtime-cancel').click();
+    await h.settle();
+    assert(h.backend.calls.some((call) => call.cmd === 'cancel_runtime_setup'), 'The Cancel button cancels the runtime setup');
+  }
+  {
+    const h = await loadAppHarness(styleBaseConfig);
+    const logsBefore = h.el('logger-console').children.length;
+    await h.emit('subtitle_partial', { text: 'hola mun' });
+    assert(h.el('feed-partial-line').textContent === 'hola mun' && h.el('feed-partial-line').hidden === false, 'Provisional text shows on its own line outside the feed');
+    await h.emit('subtitle_cue', { text: 'Hola mundo', utterance_id: 'u1', timestamp_ms: 1 });
+    assert(h.el('feed-partial-line').hidden === true && h.el('subtitles-feed-container').children.length === 1,
+      'A final cue clears the provisional line and lands in the feed');
+    assert(h.el('logger-console').children.length === logsBefore, 'Subtitles go to the stream feed only, never to the event log');
+  }
+  {
+    const h = await loadAppHarness(styleBaseConfig, { startupWarning: 'config.json.bak' });
+    assert(h.el('toast-container').children.some((toast) => toast.textContent === t('toast_config_corrupt_backup').replace('{name}', 'config.json.bak')),
+      'Startup shows a one-time warning when config.json was moved aside');
+    const obs = await loadAppHarness(styleBaseConfig, { obsUrl: 'http://127.0.0.1:8765/overlay?port=8765' });
+    assert(obs.el('input-obs-url').value === obs.el('input-obs-url').title && obs.el('input-obs-url').title.endsWith('port=8765'),
+      'The truncated OBS URL field exposes the full URL as a tooltip');
+    const update = await loadAppHarness(styleBaseConfig);
+    await update.emit('update-available', { version: '9.9.9', notes: 'Fixes' });
+    assert(update.el('badge-header-update').hidden === false && update.el('badge-header-update-text').textContent === t('update_pill').replace('{version}', '9.9.9')
+      && update.el('release-notes-body').textContent === 'Fixes', 'An update-available event shows the localized update pill and its release notes');
+  }
+  {
+    // The NVIDIA runtime is only downloaded after the user accepts the licenses.
+    const h = await loadAppHarness(styleBaseConfig, { gpuStatus: rtxStatus });
+    h.el('btn-nvidia-enable').click();
+    await h.settle();
+    h.cancelModal();
+    await h.settle();
+    assert(!h.backend.calls.some((call) => call.cmd === 'install_nvidia_runtime'), 'Declining the license confirmation never starts the NVIDIA install');
+  }
+  {
+    // The footer Save adopts the backend's config as the saved baseline and sends the Style edit with it (Style is manual save).
+    const h = await loadAppHarness(styleBaseConfig, { normalizeSave: { ws_port: 8766 } });
+    h.el('input-ws-port').value = '9000';
+    h.el('input-sub-color').value = '#ff0000';
+    h.el('input-sub-color').dispatch('input');
+    h.el('btn-save-config').click();
+    await h.settle();
+    assert(h.app.savedConfig.ws_port === 8766 && h.el('input-ws-port').value === 8766,
+      'A general save takes the saved baseline (and the untouched form fields) from the config the backend returned');
+    assert(h.el('input-sub-color').value === '#ff0000' && h.app.styleDirty === false && h.backend.config.subtitle_theme['--sub-color'] === '#ff0000',
+      'The footer Save keeps the Style edit on screen and has sent it');
+    // T18: a save that is not the footer Save (blacklist add) never leaks an unsaved Style edit to the backend
+    h.el('input-sub-color').value = '#00ff00';
+    h.el('input-sub-color').dispatch('input');
+    await h.app.addPhraseToBlacklist('spam');
+    assert(h.backend.config.subtitle_theme['--sub-color'] === '#ff0000' && h.el('input-sub-color').value === '#00ff00' && h.app.styleDirty === true,
+      'Other saves carry the saved Style, so an unsaved Style edit stays local until Save');
+  }
+  {
+    const h = await loadAppHarness(styleBaseConfig, { gpuStatus: rtxStatus });
+    await h.emit('nvidia_runtime_progress', { phase: 'downloading', percent: 50, downloaded_bytes: 5 * 1048576, total_bytes: 10 * 1048576 });
+    assert(h.el('nvidia-install-detail').textContent === t('nvidia_progress_detail').replace('{percent}', 50).replace('{done}', 5).replace('{total}', 10)
+      && h.el('nvidia-install-meter').value === 50, 'NVIDIA install progress shows percent and MB downloaded of the total');
+    await h.emit('service_status_changed', { is_running: false, asr_state: 'downloading', asr_progress: { text: 'Downloading model', percent: 30 }, ws_port: 8765, ws_clients: 0 });
+    assert(h.el('runtime-setup-text').textContent === 'Downloading model' && h.el('runtime-setup-progress').hidden === false,
+      'Worker model progress from the typed service status reaches the setup progress UI');
+  }
+  {
+    // Adding a phrase to the blacklist or a term to the prompt saves through the queue and adopts the backend's config.
+    const h = await loadAppHarness(styleBaseConfig, { normalizeSave: { ws_port: 8766 } });
+    const saves = () => h.backend.calls.filter((call) => call.cmd === 'save_config');
+    await h.app.addPhraseToBlacklist('spam phrase');
+    assert(saves().length === 1 && saves()[0].args.config.blacklist === 'x, spam phrase' && saves()[0].args.base.ws_port === 8765
+      && h.el('input-blacklist').value === 'x, spam phrase', 'A blacklisted phrase is saved with the saved config as the reference and shown in the field');
+    assert(h.app.savedConfig.ws_port === 8766, 'The blacklist save adopts the config the backend returned as the saved baseline');
+    await h.app.addTermToInitialPrompt('Kubernetes');
+    assert(saves().length === 2 && saves()[1].args.config.whisper_context_prompt_es === 'Kubernetes' && h.el('prompt-es').value === 'Kubernetes',
+      'A term added to the initial prompt is saved and shown in the prompt field');
+    await h.app.addPhraseToBlacklist('SPAM phrase');
+    assert(saves().length === 3 && saves()[2].args.config.blacklist === 'x, spam phrase', 'A phrase that is already blacklisted is not added twice');
+  }
+  {
+    const h = await loadAppHarness(styleBaseConfig);
+    h.el('select-subtitle-style').value = 'neon';
+    h.el('select-subtitle-style').dispatch('change');
+    await h.runTimers();
+    assert(h.el('sub-style-preview-text').className === 'sub-box visible style-neon', 'The Style tab preview shows the chosen built-in style');
+  }
+  {
+    const h = await loadAppHarness(styleBaseConfig, { gpuStatus: rtxStatus, holdInstall: true });
+    h.el('btn-nvidia-enable').click();
+    await h.settle();
+    await h.confirmModal();
+    h.el('btn-nvidia-cancel').click();
+    await h.settle();
+    assert(h.backend.calls.some((call) => call.cmd === 'cancel_nvidia_runtime_install'), 'The install Cancel button cancels the NVIDIA runtime install');
+    h.backend.releaseInstall();
+    await h.settle();
+  }
+
+  {
+    // Subtitle feed module with a minimal fake DOM: cap, dedupe, safe text, blocked marking, keyboard and live state.
+    class Node {
+      constructor(tag) { Object.assign(this, { tagName: tag, children: [], parent: null, dataset: {}, attrs: {}, listeners: {}, classes: new Set(), hidden: false, textContent: '', style: {}, scrollTop: 0, scrollHeight: 0, clientHeight: 0, offsetHeight: 10, className: '', innerHTMLWrites: [] }); }
+      set innerHTML(value) { this.innerHTMLWrites.push(value); }
+      get classList() { return { add: (c) => this.classes.add(c), remove: (c) => this.classes.delete(c), contains: (c) => this.classes.has(c), toggle: (c, force) => { if (force) this.classes.add(c); else this.classes.delete(c); } }; }
+      hasClass(name) { return this.classes.has(name) || this.className.split(/\s+/).includes(name); }
+      appendChild(child) { child.parent = this; this.children.push(child); return child; }
+      remove() { if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this); this.parent = null; }
+      all(name, found = []) { for (const child of this.children) { if (child.hasClass(name)) found.push(child); child.all(name, found); } return found; }
+      querySelectorAll(selector) { return this.all(selector.slice(1)); }
+      querySelector(selector) { return this.all(selector.slice(1))[0] ?? null; }
+      contains(node) { return node === this || this.children.some((child) => child.contains(node)); }
+      closest(selector) { for (let node = this; node; node = node.parent) if (node.hasClass(selector.slice(1))) return node; return null; }
+      setAttribute(name, value) { this.attrs[name] = String(value); }
+      getAttribute(name) { return this.attrs[name] ?? null; }
+      addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+      removeEventListener() {}
+      fire(type, event = {}) { for (const fn of this.listeners[type] ?? []) fn({ target: this, preventDefault() {}, stopPropagation() {}, ...event }); }
+      focus() { fakeDocument.activeElement = this; }
+      getBoundingClientRect() { return { top: 10, bottom: 30, left: 10, right: 100 }; }
+    }
+    const documentListeners = {};
+    const fakeDocument = {
+      activeElement: null, documentElement: { clientWidth: 800, clientHeight: 600 },
+      createElement: (tag) => new Node(tag),
+      addEventListener: (type, fn) => { (documentListeners[type] ??= []).push(fn); },
+      removeEventListener() {},
+    };
+    const fire = (type, event) => { for (const fn of documentListeners[type] ?? []) fn({ preventDefault() {}, ...event }); };
+    const buildFeed = (status = { is_running: false }) => {
+      const els = { cardSubtitlesFeed: new Node('div'), subtitlesFeedContainer: new Node('div'), feedEmptyState: new Node('div'), feedCountBadge: new Node('span'),
+        feedPartialLine: new Node('div'), feedActionMenu: new Node('div'), btnClearFeed: new Node('button') };
+      els.feedActionMenu.hidden = true;
+      for (const action of ['blacklist', 'prompt', 'copy']) { const btn = new Node('button'); btn.className = 'feed-menu-btn'; btn.dataset.action = action; els.feedActionMenu.appendChild(btn); }
+      const calls = [];
+      const scope = { realModules: { 'runtime-settings.js': runtimeSettings, 'i18n.js': i18nModule }, window: { innerWidth: 800, innerHeight: 600, addEventListener() {} }, document: fakeDocument,
+        navigator: {}, setTimeout, clearTimeout, setInterval, Option: class {}, alert() {}, confirm: () => true };
+      const { createSubtitleFeed } = loadSourceModule('modules/subtitle-feed.js', new Map(), scope);
+      const feed = createSubtitleFeed({ elements: els, getStatus: () => status, onBlacklistPhrase: async (text) => calls.push(['blacklist', text]), onAddPromptTerm: async (text) => calls.push(['prompt', text]) });
+      feed.bindControls();
+      return { els, feed, calls };
+    };
+    const items = (els) => els.subtitlesFeedContainer.all('feed-item');
+    {
+      const { els, feed } = buildFeed();
+      for (let i = 0; i < 125; i++) feed.addSubtitleToFeed(`cue ${i}`, { utterance_id: `u${i}` });
+      assert(items(els).length === 120 && els.feedCountBadge.textContent === '120' && items(els)[0].dataset.text === 'cue 5',
+        'The feed keeps a circular buffer of the newest 120 cues');
+      feed.addSubtitleToFeed('cue 124', { utterance_id: 'u124' });
+      feed.addSubtitleToFeed('another', { utterance_id: 'u124' });
+      feed.addSubtitleToFeed('   ');
+      assert(items(els).length === 120, 'The same utterance, a repeat within 350 ms and blank text are ignored');
+    }
+    {
+      const { els, feed } = buildFeed();
+      const box = els.subtitlesFeedContainer;
+      box.scrollHeight = 1000; box.clientHeight = 200; box.scrollTop = 800;
+      feed.addSubtitleToFeed('at the bottom', { utterance_id: 's1' });
+      assert(box.scrollTop === 1000, 'A feed scrolled to the bottom follows new cues');
+      box.scrollTop = 100;
+      feed.addSubtitleToFeed('reading history', { utterance_id: 's2' });
+      assert(box.scrollTop === 100, 'A feed scrolled up to read history stays where it is');
+    }
+    {
+      const { els, feed } = buildFeed();
+      const hostile = '<img src=x onerror=alert(1)>';
+      feed.addSubtitleToFeed(hostile, { utterance_id: 'x1' });
+      const written = [];
+      const collect = (node) => { written.push(...node.innerHTMLWrites); node.children.forEach(collect); };
+      collect(els.subtitlesFeedContainer);
+      const textNode = items(els)[0].all('feed-item-text')[0];
+      assert(textNode.textContent === hostile && written.every((markup) => !markup.includes('<img')), 'Cue text reaches the DOM only through textContent');
+      feed.addSubtitleToFeed('Say hello World', { utterance_id: 'x2' });
+      feed.markFeedItemsBlocked('HELLO world');
+      const blocked = items(els).filter((item) => item.hasClass('feed-item-blocked'));
+      assert(blocked.length === 1 && blocked[0].dataset.text === 'Say hello World' && blocked[0].all('feed-item-badge-blocked').length === 1,
+        'Blacklisting a phrase marks every matching item as blocked, case-insensitively');
+    }
+    {
+      const { els, feed, calls } = buildFeed();
+      feed.addSubtitleToFeed('menu cue', { utterance_id: 'm1' });
+      const trigger = items(els)[0].all('btn-feed-item-menu')[0];
+      const buttons = els.feedActionMenu.all('feed-menu-btn');
+      trigger.fire('click');
+      assert(els.feedActionMenu.hidden === false && fakeDocument.activeElement === buttons[0], 'Opening the item menu focuses its first action');
+      els.feedActionMenu.fire('keydown', { key: 'ArrowDown' });
+      assert(fakeDocument.activeElement === buttons[1], 'ArrowDown moves focus to the next action');
+      els.feedActionMenu.fire('keydown', { key: 'ArrowUp' });
+      els.feedActionMenu.fire('keydown', { key: 'ArrowUp' });
+      assert(fakeDocument.activeElement === buttons[2], 'ArrowUp wraps from the first action to the last');
+      els.feedActionMenu.fire('keydown', { key: 'Home' });
+      assert(fakeDocument.activeElement === buttons[0], 'Home focuses the first action');
+      els.feedActionMenu.fire('keydown', { key: 'End' });
+      assert(fakeDocument.activeElement === buttons[2], 'End focuses the last action');
+      fire('keydown', { key: 'Escape' });
+      assert(els.feedActionMenu.hidden === true && fakeDocument.activeElement === trigger, 'Escape closes the menu and returns focus to its trigger');
+      trigger.fire('click');
+      els.feedActionMenu.fire('keydown', { key: 'Tab' });
+      assert(els.feedActionMenu.hidden === true, 'Tab leaves and closes the menu');
+      trigger.fire('click');
+      els.feedActionMenu.fire('click', { target: buttons[0] });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert(calls.length === 1 && calls[0][0] === 'blacklist' && calls[0][1] === 'menu cue' && els.feedActionMenu.hidden === true,
+        'The Blacklist action hands the cue text to the injected vocabulary handler and closes the menu');
+    }
+    {
+      const live = buildFeed({ is_running: true });
+      live.feed.syncFeedState({ is_running: true });
+      assert(live.els.cardSubtitlesFeed.classes.has('feed-active') && live.els.feedEmptyState.textContent === t('feed_listening_live'),
+        'The feed card goes live while the service runs or in Monitor Mode');
+      const monitor = buildFeed();
+      monitor.feed.syncFeedState({ is_running: false, monitor_mode: true });
+      assert(monitor.els.cardSubtitlesFeed.classes.has('feed-active'), 'Monitor Mode also marks the feed live');
+      const idle = buildFeed();
+      idle.feed.syncFeedState({ is_running: false });
+      assert(!idle.els.cardSubtitlesFeed.classes.has('feed-active') && idle.els.feedEmptyState.textContent === t('feed_empty_hint'), 'An idle service shows the empty hint');
+    }
   }
 
   // Restore Spanish as default

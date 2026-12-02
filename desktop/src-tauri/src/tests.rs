@@ -1016,20 +1016,27 @@ fn profile_presets_match_expected_values() {
             .iter()
             .map(|profile| profile.id.as_str())
             .collect::<Vec<_>>(),
-        vec!["fast", "balanced", "quality", "stable_streaming"]
+        vec!["parakeet_recommended", "fast", "balanced", "quality", "stable_streaming"]
     );
-    let fast = &presets[0];
+    let parakeet = &presets[0];
+    assert_eq!(parakeet.device, "cpu");
+    assert_eq!(parakeet.model_size, "parakeet (Multilingüe ES/EN, CPU)");
+    assert_eq!(parakeet.silence_timeout, 0.5);
+    assert_eq!(parakeet.subtitle_backlog_policy, "auto");
+    assert_eq!(parakeet.subtitle_max_live_delay_sec, 10.0);
+    assert_eq!(parakeet.subtitle_catchup_interval_sec, 1.5);
+    let fast = &presets[1];
     assert_eq!(fast.device, "cpu");
     assert_eq!(fast.model_size, "base (Rápido)");
     assert_eq!(fast.subtitle_backlog_policy, "live_only");
     assert_eq!(fast.subtitle_catchup_interval_sec, 0.8);
-    let balanced = &presets[1];
+    let balanced = &presets[2];
     assert_eq!(balanced.subtitle_backlog_policy, "auto");
     assert_eq!(balanced.subtitle_max_live_delay_sec, 10.0);
-    let quality = &presets[2];
+    let quality = &presets[3];
     assert_eq!(quality.model_size, "turbo (Máxima precisión GPU)");
     assert_eq!(quality.subtitle_catchup_interval_sec, 2.0);
-    let stable = &presets[3];
+    let stable = &presets[4];
     assert_eq!(stable.device, "cpu");
     assert_eq!(stable.subtitle_max_live_delay_sec, 6.0);
 }
@@ -1289,23 +1296,6 @@ fn isolated_test_homes_are_unique_under_parallel_creation() {
     for home in homes {
         std::fs::remove_dir(home).expect("remove test-owned isolated home");
     }
-}
-
-#[test]
-fn test_subtitle_cue_dto_serialization() {
-    let cue = SubtitleCueDto {
-        id: 12345,
-        start: 0.5,
-        end: 2.5,
-        text: "Hola mundo".to_string(),
-        style: "karaoke".to_string(),
-        timestamp_ms: 1700000000000,
-    };
-
-    let json = serde_json::to_string(&cue).expect("Serialization failed");
-    assert!(json.contains("Hola mundo"));
-    assert!(json.contains("karaoke"));
-    assert!(json.contains("12345"));
 }
 
 #[test]
@@ -1791,26 +1781,6 @@ fn test_obs_overlay_url_rejects_relative_path() {
 }
 
 
-#[test]
-fn test_subtitle_cue_broadcasts_as_live_wire_message() {
-    let cue = SubtitleCueDto {
-        id: 42,
-        start: 0.0,
-        end: 3.0,
-        text: "LiveAudio test subtitle".to_string(),
-        style: "neon".to_string(),
-        timestamp_ms: 42,
-    };
-
-    let wire = crate::commands::test_subtitle_wire_message(&cue);
-
-    assert_eq!(wire.id, "42");
-    assert_eq!(wire.text, "LiveAudio test subtitle");
-    assert_eq!(wire.style, "neon");
-    assert!(!wire.is_replay);
-    assert_eq!(wire.catchup_interval_sec, 0.0);
-}
-
 #[tokio::test]
 async fn saving_subtitle_theme_pushes_it_to_the_running_obs_server() {
     let state = AppState::default();
@@ -2148,6 +2118,7 @@ fn test_gpu_backend_status_dto() {
 #[test]
 fn gpu_status_preference_honors_device_like_start() {
     let mut config = LiveAudioConfig::default();
+    config.model_size = "small (Balance CPU)".into();
     config.asr_backend = "auto".into();
     config.device = "cpu".into();
     assert_eq!(crate::commands::gpu_status_pref(&config), "ort");

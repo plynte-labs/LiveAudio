@@ -4,6 +4,32 @@ Todos los cambios notables de LiveAudio se documentan aquí.
 
 ---
 
+## [1.6.6] - 2026-12-01
+
+### Added
+
+- **Ribbon stack order** — Choose whether the newest Ribbon line appears on top (default) or below, in book reading order. Thanks to [@scryptkyddy](https://github.com/scryptkyddy) for the idea ([#40](https://github.com/plynte-labs/LiveAudio/issues/40)).
+- **Reading-speed subtitle duration** — Each subtitle now stays on screen as long as it takes to read it: characters ÷ reading speed (default 15 chars/s), within a minimum (5 s) and a maximum (15 s). Long lines no longer disappear before viewers can finish them. The three settings live in the Subtitles tab; overlay URLs can override them with `?min=`, `?max=` and `?cps=`. A custom "Time on screen" from a saved style becomes the new minimum.
+- **"Parakeet (Recommended)" profile** — CPU-first preset that runs on any PC without CUDA; it is the default for new installs. Existing profiles are unchanged.
+
+### Changed
+
+- **Display settings reach the OBS overlay** — Display mode, Ribbon lines, Ribbon order and the duration settings are sent to open overlays over WebSocket when you save (and to overlays that connect later), with no URL change. URL parameters still win when present.
+- **Explicit save on every tab** — Home, Subtitles, Style and Advanced show an "Unsaved changes" chip and ask Save or Discard when you leave the tab or close the app. Style no longer saves on every change: edits show in the in-app preview and reach OBS when you press Save.
+- **Ribbon Order** is enabled only when Display Mode is Ribbon, with a tooltip explaining how to enable it.
+- **Details menu redesigned** — WebSocket, VAD, model, device and audio input in readable label/value rows that wrap instead of being cut off; the VAD indicator moved into it.
+- **Confirmation before clearing** the live subtitle feed and the event log.
+- **Frontend split into modules** — `app.js` was split into focused ES modules; the frontend test suite now checks behavior instead of source text.
+- The Live Subtitles Feed "Test" button was removed.
+
+### Fixed
+
+- **Engine and performance card overflowed** horizontally on small windows; Model and Compute now stack in one column.
+- **Spanish text in the English UI** — The hardware status prefix ("Configurado"), the default audio device suffix, the prompt suggestion toast and the event log button titles are now translated.
+- **Maximize/Restore button** shows the right label for the window state.
+
+---
+
 ## [1.6.5] - 2026-11-24
 
 **Parakeet es ahora el modelo recomendado** en lugar de Whisper para español e inglés: casi no alucina frases en silencio o ruido y en CPU es aproximadamente el doble de rápido que Whisper `small`. Whisper sigue disponible para otros idiomas, la traducción al inglés y el prompt de contexto.

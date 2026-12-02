@@ -25,57 +25,6 @@ const htmlContent = fs.readFileSync(htmlPath, 'utf8');
 // =============================================================================
 
 describe('Static: Mode and Line Parameter Parsing', () => {
-  it('parses ?mode= URL parameter via urlParams.get("mode")', () => {
-    assert.match(
-      htmlContent,
-      /urlParams\.get\(\s*['"]mode['"]\s*\)/,
-      'Overlay must parse ?mode= from the URL via urlParams.get("mode")'
-    );
-  });
-
-  it('parses ?lines= URL parameter via urlParams.get("lines")', () => {
-    assert.match(
-      htmlContent,
-      /urlParams\.get\(\s*['"]lines['"]\s*\)/,
-      'Overlay must parse ?lines= from the URL via urlParams.get("lines")'
-    );
-  });
-
-  it('contains valid display modes set: single, ribbon, adaptive', () => {
-    for (const mode of ['single', 'ribbon', 'adaptive']) {
-      assert.ok(htmlContent.includes(`'${mode}'`), `Client must recognize '${mode}' mode`);
-    }
-  });
-
-  it('defaults resolvedMode to "adaptive"', () => {
-    assert.match(
-      htmlContent,
-      /resolvedMode\s*=/,
-      'A resolvedMode variable must hold the resolved render mode'
-    );
-    assert.match(
-      htmlContent,
-      /resolvedMode\s*=[^;]*['"]adaptive['"]/,
-      'resolvedMode must default to "adaptive" when ?mode= is absent or invalid'
-    );
-  });
-
-  it('reads resolvedMode in the render path decision (anti-dead-variable guard)', () => {
-    const enqueueMatch = htmlContent.match(/function enqueueSubtitle\([^)]*\)\s*\{(.*?)\n {8}\}/s);
-    assert.ok(enqueueMatch, 'enqueueSubtitle function body not found');
-    assert.ok(
-      enqueueMatch[1].includes('resolveRenderStacked'),
-      'enqueueSubtitle must invoke resolveRenderStacked'
-    );
-
-    const decisionMatch = htmlContent.match(/function resolveRenderStacked\([^)]*\)\s*\{(.*?)\n {8}\}/s);
-    assert.ok(decisionMatch, 'resolveRenderStacked function body not found');
-    assert.ok(
-      decisionMatch[1].includes('resolvedMode'),
-      'resolveRenderStacked must read resolvedMode'
-    );
-  });
-
   it('clamps ?lines= client-side between 1 and 8', () => {
     assert.match(
       htmlContent,
@@ -99,13 +48,6 @@ describe('Static: Mode and Line Parameter Parsing', () => {
     );
   });
 
-  it('reads ribbonMaxLines in the eviction render path', () => {
-    const occurrences = (htmlContent.match(/ribbonMaxLines/g) || []).length;
-    assert.ok(
-      occurrences >= 2,
-      'ribbonMaxLines must be both defined and read in the render path'
-    );
-  });
 });
 
 describe('Static: Single Mode Legacy Path Restoration', () => {
@@ -266,14 +208,6 @@ describe('Static: Ribbon Stacking CSS and Layout Direction', () => {
 });
 
 describe('Static: Adaptive State Machine Rules', () => {
-  it('defines module-level adaptiveState variable', () => {
-    assert.match(
-      htmlContent,
-      /adaptiveState\s*=/,
-      'Adaptive machine must have an adaptiveState variable'
-    );
-  });
-
   it('promotes on pendingQueue length > 1 OR isReplay', () => {
     assert.match(
       htmlContent,
@@ -336,13 +270,8 @@ describe('Static: Adaptive State Machine Rules', () => {
   it('adopts live box remaining lifetime upon promotion', () => {
     assert.match(
       htmlContent,
-      /SUB_LIFETIME_MS\s*=\s*5000/,
-      'SUB_LIFETIME_MS must be 5000'
-    );
-    assert.match(
-      htmlContent,
-      /Math\.max\(\s*0\s*,\s*subLifetimeMs\s*-\s*\(\s*Date\.now\(\)\s*-\s*bornAt\s*\)/,
-      'Adoption must re-arm for remaining lifetime'
+      /Math\.max\(\s*0\s*,\s*\(box\._dwellMs \?\? minDwellMs\(\)\)\s*-\s*\(\s*Date\.now\(\)\s*-\s*bornAt\s*\)/,
+      'Adoption must re-arm for the remaining per-line dwell'
     );
 
     const adoptMatch = htmlContent.match(/function adoptBoxIntoRibbon\([^)]*\)\s*\{(.*?)\n {8}\}/s);
@@ -432,26 +361,6 @@ describe('Static: Backpressure and Queue Safety', () => {
     );
   });
 
-  it('maintains pendingQueue.shift() for oldest packet discard', () => {
-    assert.ok(
-      htmlContent.includes('pendingQueue.shift()'),
-      'Single-mode discard-oldest backpressure must be preserved'
-    );
-  });
-
-  it('decouples visible depth governed by ribbonMaxLines from transport queue', () => {
-    assert.ok(
-      htmlContent.includes('ribbonMaxLines'),
-      'Visible cap must be governed by ribbonMaxLines, not MAX_PENDING_QUEUE'
-    );
-  });
-
-  it('renders ribbon path via renderStacked without waiting on isShowing gate', () => {
-    assert.ok(
-      htmlContent.includes('renderStacked'),
-      'Ribbon rendering must use a renderStacked path, not the isShowing gate'
-    );
-  });
 });
 
 // =============================================================================
@@ -646,5 +555,81 @@ describe('Runtime: provisional partial subtitles', () => {
   it('keys partial frames on partial_text so overlays that predate them ignore the frame', () => {
     assert.match(htmlContent, /data\.type === 'subtitle_partial'/);
     assert.doesNotMatch(htmlContent, /data\.partial_text\s*\)\s*\{\s*enqueue/);
+  });
+});
+
+// =============================================================================
+// Display settings over WebSocket (ribbon order, mode, lines)
+// =============================================================================
+
+describe('Display message and ribbon order', () => {
+  it('applies a display message: newest-bottom class, line cap, and back to newest-top', () => {
+    const r = runScenario('displayMessage');
+    assert.equal(r.stacked.bottom, true, 'newest_bottom must add ribbon-newest-bottom');
+    assert.equal(r.stacked.ribbon, true);
+    assert.deepEqual(r.stacked.texts, ['two', 'three'], 'cap of 2 lines evicts the oldest; DOM order stays oldest..newest');
+    assert.equal(r.backOnTop, false, 'newest_top removes the class');
+  });
+
+  it('switching to single through a display message leaves ribbon mode and clears the stack', () => {
+    const r = runScenario('displayMessage');
+    assert.equal(r.ribbonAfterSingle, false);
+    assert.equal(r.liveAfterSingle, 0);
+  });
+
+  it('URL params ?mode= ?lines= ?order= win over the display message', () => {
+    const r = runScenario('displayUrlOverride', undefined, '?mode=single&order=newest_top&lines=5');
+    assert.equal(r.bottom, false, '?order=newest_top beats newest_bottom from the message');
+    assert.equal(r.ribbon, false, '?mode=single beats ribbon from the message');
+  });
+
+  it('?order=newest_bottom applies at load without any message', () => {
+    const r = runScenario('displayUrlOverride', undefined, '?mode=ribbon&order=newest_bottom');
+    assert.equal(r.bottom, true);
+    assert.equal(r.ribbon, true);
+  });
+
+  it('CSS: newest-bottom switches the ribbon to flex-direction column', () => {
+    assert.match(
+      htmlContent,
+      /#subtitle-container\.ribbon-active\.ribbon-newest-bottom\s*\{[^}]*flex-direction:\s*column;/,
+    );
+  });
+});
+
+// =============================================================================
+// Reading-speed time on screen: clamp(chars / cps, min, max)
+// =============================================================================
+
+describe('Reading-speed dwell', () => {
+  for (const [name, scenario] of [['ribbon', 'dwellRibbon'], ['single', 'dwellSingle']]) {
+    it(`${name}: short line stays the minimum, long lines scale with length, very long lines stop at the maximum`, () => {
+      const r = runScenario(scenario);
+      assert.deepEqual(r, { short: 5000, mid: 10000, long: 15000 });
+    });
+  }
+
+  it('URL ?min= ?max= ?cps= win over the display message', () => {
+    const r = runScenario('dwellUrl', undefined, '?mode=ribbon&min=2&max=8&cps=30');
+    assert.deepEqual(r, { short: 2000, mid: 5000, long: 8000 });
+  });
+
+  it('a later display message changes the next line, not the stored defaults', () => {
+    const r = runScenario('dwellUpdate');
+    assert.deepEqual(r, { before: 5000, short: 3000, mid: 4000, long: 6000 });
+  });
+
+  it('clamps received values defensively (cps 1000 -> 40, min 0.1 -> 1 s) and keeps max >= min', () => {
+    const r = runScenario('dwellClamp');
+    assert.deepEqual(r, { low: { short: 1000, long: 15000 }, inverted: 20000 });
+  });
+
+  it('theme --sub-lifetime is only a fallback minimum; the display message wins', () => {
+    const r = runScenario('dwellThemeFallback');
+    assert.deepEqual(r, { theme: 8000, display: 4000 });
+  });
+
+  it('a final that replaces a provisional line is timed by the final length', () => {
+    assert.deepEqual(runScenario('dwellPartial'), { final: 10000 });
   });
 });

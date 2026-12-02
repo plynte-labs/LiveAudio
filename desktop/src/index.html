@@ -16,7 +16,7 @@
       <div class="brand" data-tauri-drag-region>
         <img src="assets/logo.png" alt="LiveAudio Fran" class="brand-logo" data-tauri-drag-region>
         <h1>LiveAudio</h1>
-        <button type="button" id="btn-about" class="brand-badge" aria-label="About LiveAudio" data-i18n-aria-label="btn_about" title="About LiveAudio" data-i18n-title="btn_about" aria-haspopup="dialog"><svg class="lucide lucide-info" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg><span data-i18n="app_version">v1.6.5</span><span class="brand-badge-more"><span aria-hidden="true">&middot;</span> <span data-i18n="badge_info_label">Info y estadísticas</span></span><svg class="lucide lucide-chevron-right" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>
+        <button type="button" id="btn-about" class="brand-badge" aria-label="About LiveAudio" data-i18n-aria-label="btn_about" title="About LiveAudio" data-i18n-title="btn_about" aria-haspopup="dialog"><svg class="lucide lucide-info" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg><span data-i18n="app_version">v1.6.6</span><span class="brand-badge-more"><span aria-hidden="true">&middot;</span> <span data-i18n="badge_info_label">Info y estadísticas</span></span><svg class="lucide lucide-chevron-right" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>
         <button type="button" id="badge-header-update" class="badge-header-update" role="status" aria-live="polite" title="Actualización disponible" data-i18n-title="lbl_group_updates" hidden>
           <span class="badge-update-dot"></span>
           <span id="badge-header-update-text">Update</span>
@@ -25,21 +25,28 @@
 
       <div class="header-right">
         <div class="header-status">
-          <div id="pill-vad" class="pill pill-vad" role="status" aria-live="polite">
-            <span class="pill-dot"></span>
-            <span id="pill-vad-text">VAD: Silencio</span>
-          </div>
-
           <details class="status-details">
             <summary data-i18n="header_details">Detalles</summary>
             <div class="status-detail-items">
-              <div id="pill-ws" class="pill pill-ws">
-                <span class="pill-dot"></span>
-                <span id="pill-ws-text">WS: 8765 (0 cli)</span>
+              <div id="pill-ws" class="status-row pill-ws">
+                <span class="status-row-label" data-i18n="lbl_status_websocket">WebSocket</span>
+                <span class="status-row-value"><span class="pill-dot"></span><span id="pill-ws-text">8765 · 0</span></span>
               </div>
-
-              <div id="pill-hw" class="pill" title="Hardware y modelo ASR activo" data-i18n-title="title_pill_hw">
-                small | CUDA
+              <div id="pill-vad" class="status-row pill-vad" role="status" aria-live="polite">
+                <span class="status-row-label" data-i18n="lbl_status_vad">VAD</span>
+                <span class="status-row-value"><span class="pill-dot"></span><span id="pill-vad-text">Silencio</span></span>
+              </div>
+              <div class="status-row">
+                <span class="status-row-label" data-i18n="lbl_status_model">Modelo</span>
+                <span id="status-model" class="status-row-value">small</span>
+              </div>
+              <div id="pill-device" class="status-row">
+                <span class="status-row-label" data-i18n="lbl_status_device">Dispositivo</span>
+                <span id="status-device" class="status-row-value">CPU</span>
+              </div>
+              <div class="status-row">
+                <span class="status-row-label" data-i18n="lbl_status_input">Entrada de audio</span>
+                <span id="status-input" class="status-row-value">-</span>
               </div>
             </div>
           </details>
@@ -57,7 +64,7 @@
           <button id="win-btn-minimize" class="win-btn" title="Minimizar" data-i18n-title="btn_minimize">
             <svg width="12" height="12" viewBox="0 0 12 12"><rect x="1" y="5.5" width="10" height="1" fill="currentColor"/></svg>
           </button>
-          <button id="win-btn-maximize" class="win-btn" title="Maximizar / Restaurar" data-i18n-title="btn_maximize">
+          <button id="win-btn-maximize" class="win-btn" title="Maximizar" data-i18n-title="btn_maximize">
             <svg width="12" height="12" viewBox="0 0 12 12"><rect id="win-icon-rect" x="1.5" y="1.5" width="9" height="9" stroke="currentColor" stroke-width="1" fill="none"/></svg>
           </button>
           <button id="win-btn-close" class="win-btn win-btn-close" title="Cerrar" data-i18n-title="btn_close">
@@ -98,6 +105,9 @@
 
           <div class="tab-content">
             <section id="tab-setup" class="tab-pane active" role="tabpanel" aria-labelledby="tab-setup-tab" tabindex="0">
+              <div class="style-actions adv-actions">
+                <span id="chip-setup-unsaved" class="chip-unsaved" role="status" aria-live="polite" data-i18n="unsaved_chip" hidden>Cambios sin guardar</span>
+              </div>
               <div id="card-nvidia-runtime" class="release-notes-card nvidia-card" hidden>
                 <div class="release-notes-header">
                   <span class="release-notes-badge" data-i18n="nvidia_card_title">Tu tarjeta NVIDIA puede transcribir más rápido</span>
@@ -162,6 +172,7 @@
                 <label for="select-profile" data-i18n="lbl_profile">Perfil recomendado</label>
                 <select id="select-profile" class="form-control">
                   <option value="custom" data-i18n="opt_profile_custom">Personalizado</option>
+                  <option value="parakeet_recommended" data-i18n="opt_profile_parakeet_recommended">Parakeet (Recomendado)</option>
                   <option value="fast" data-i18n="opt_profile_fast">Rápido</option>
                   <option value="balanced" data-i18n="opt_profile_balanced">Balanceado</option>
                   <option value="quality" data-i18n="opt_profile_quality">Calidad</option>
@@ -173,6 +184,9 @@
             </section>
 
             <section id="tab-subtitles" class="tab-pane" role="tabpanel" aria-labelledby="tab-subtitles-tab" tabindex="0" hidden>
+              <div class="style-actions adv-actions">
+                <span id="chip-subtitles-unsaved" class="chip-unsaved" role="status" aria-live="polite" data-i18n="unsaved_chip" hidden>Cambios sin guardar</span>
+              </div>
               <div class="form-row">
                 <div class="form-group">
                   <label for="select-display-mode" data-i18n="lbl_display_mode">Modo de Visualización</label>
@@ -191,6 +205,42 @@
                     <span id="val-ribbon-lines" class="slider-value">3</span>
                   </div>
                   <span class="form-hint" data-i18n="hint_ribbon_lines">Máximo de líneas de subtítulos acumuladas simultáneamente en modo Ribbon.</span>
+                </div>
+
+                <div class="form-group" id="group-ribbon-order">
+                  <label for="select-ribbon-order" data-i18n="lbl_ribbon_order">Orden del Ribbon</label>
+                  <select id="select-ribbon-order" class="form-control">
+                    <option value="newest_top" selected data-i18n="opt_ribbon_newest_top">Más reciente arriba</option>
+                    <option value="newest_bottom" data-i18n="opt_ribbon_newest_bottom">Más reciente abajo</option>
+                  </select>
+                  <span class="form-hint" data-i18n="hint_ribbon_order">Dirección en que se apilan las líneas en modo Ribbon.</span>
+                </div>
+
+                <div class="form-group">
+                  <label for="slider-reading-cps" data-i18n="lbl_reading_cps">Velocidad de lectura (caracteres/s)</label>
+                  <div class="slider-container">
+                    <input type="range" id="slider-reading-cps" min="5" max="40" step="1" value="15">
+                    <span id="val-reading-cps" class="slider-value">15</span>
+                  </div>
+                  <span class="form-hint" data-i18n="hint_reading_cps">Cada subtítulo permanece el tiempo que toma leerlo, dentro del mínimo y el máximo.</span>
+                </div>
+
+                <div class="form-group">
+                  <label for="slider-min-duration" data-i18n="lbl_min_duration">Tiempo mínimo en pantalla (s)</label>
+                  <div class="slider-container">
+                    <input type="range" id="slider-min-duration" min="1" max="30" step="0.5" value="5">
+                    <span id="val-min-duration" class="slider-value">5s</span>
+                  </div>
+                  <span class="form-hint" data-i18n="hint_min_duration">Los subtítulos cortos permanecen al menos este tiempo.</span>
+                </div>
+
+                <div class="form-group">
+                  <label for="slider-max-duration" data-i18n="lbl_max_duration">Tiempo máximo en pantalla (s)</label>
+                  <div class="slider-container">
+                    <input type="range" id="slider-max-duration" min="2" max="60" step="0.5" value="15">
+                    <span id="val-max-duration" class="slider-value">15s</span>
+                  </div>
+                  <span class="form-hint" data-i18n="hint_max_duration">Los subtítulos largos nunca permanecen más que este tiempo.</span>
                 </div>
               </div>
 
@@ -221,7 +271,7 @@
                   <button type="button" id="btn-sub-preset-save" class="btn-secondary btn-compact" data-i18n="btn_sub_preset_save">Guardar</button>
                   <button type="button" id="btn-sub-preset-delete" class="btn-secondary btn-compact" data-i18n="btn_sub_preset_delete">Eliminar</button>
                   <button type="button" id="btn-sub-style-reset" class="btn-secondary btn-compact" data-i18n="btn_sub_style_reset">Restablecer estilo</button>
-                  <span id="chip-sub-style-unsaved" class="chip-unsaved" role="status" aria-live="polite" data-i18n="sub_style_unsaved" hidden>Cambios sin guardar</span>
+                  <span id="chip-sub-style-unsaved" class="chip-unsaved" role="status" aria-live="polite" data-i18n="unsaved_chip" hidden>Cambios sin guardar</span>
                 </div>
                 <span id="sub-style-status" class="form-hint" role="status" aria-live="polite"></span>
               </div>
@@ -320,11 +370,6 @@
                     <label for="input-sub-anim-duration" data-i18n="lbl_sub_anim_duration">Duración de animación (s)</label>
                     <input type="number" id="input-sub-anim-duration" class="form-control" min="0.1" max="2" step="0.1" value="0.3">
                   </div>
-
-                  <div class="form-group">
-                    <label for="input-sub-lifetime" data-i18n="lbl_sub_lifetime">Tiempo en pantalla (s)</label>
-                    <input type="number" id="input-sub-lifetime" class="form-control" min="1.5" max="15" step="0.5" value="5">
-                  </div>
                 </div>
               </div>
             </section>
@@ -332,7 +377,7 @@
             <section id="tab-advanced" class="tab-pane" role="tabpanel" aria-labelledby="tab-advanced-tab" tabindex="0" hidden>
               <div class="style-actions adv-actions">
                 <span class="form-hint" data-i18n="adv_intro">Los cambios se aplican al pulsar Guardar. Los ajustes marcados con "Requiere reinicio" se activan cuando el servicio se reinicia.</span>
-                <span id="chip-adv-unsaved" class="chip-unsaved" role="status" aria-live="polite" data-i18n="adv_unsaved" hidden>Cambios sin guardar</span>
+                <span id="chip-adv-unsaved" class="chip-unsaved" role="status" aria-live="polite" data-i18n="unsaved_chip" hidden>Cambios sin guardar</span>
               </div>
 
               <div class="card adv-card" id="card-adv-engine">
@@ -687,9 +732,6 @@
               <span id="feed-count-badge" class="badge-counter" title="Subtítulos en búfer" data-i18n-title="title_feed_count">0</span>
             </div>
             <div class="feed-controls">
-              <button id="btn-test-subtitle" class="btn-secondary btn-compact" type="button" data-i18n="btn_test_subtitle" title="Enviar subtítulo de prueba" data-i18n-title="title_test_subtitle">
-                Probar
-              </button>
               <button id="btn-clear-feed" class="btn-secondary btn-compact" type="button" data-i18n="btn_clear_feed" title="Limpiar feed" data-i18n-title="title_clear_feed">
                 Limpiar
               </button>
@@ -740,9 +782,9 @@
               <span id="logger-count-badge" class="badge-counter">0</span>
             </div>
             <div class="logger-controls">
-              <button id="btn-toggle-logger" class="btn-secondary btn-compact" type="button" aria-expanded="false" aria-controls="logger-console" data-i18n="btn_toggle_logger_show" title="Mostrar eventos">Mostrar</button>
-              <button id="btn-clear-logs" class="btn-secondary btn-compact" type="button" data-i18n="btn_clear_logs" title="Limpiar eventos">Limpiar</button>
-              <button id="btn-copy-logs" class="btn-secondary btn-compact" type="button" data-i18n="btn_copy_logs" title="Copiar al portapapeles">Copiar</button>
+              <button id="btn-toggle-logger" class="btn-secondary btn-compact" type="button" aria-expanded="false" aria-controls="logger-console" data-i18n="btn_toggle_logger_show" title="Mostrar eventos" data-i18n-title="title_logger_show">Mostrar</button>
+              <button id="btn-clear-logs" class="btn-secondary btn-compact" type="button" data-i18n="btn_clear_logs" title="Limpiar eventos" data-i18n-title="title_logger_clear">Limpiar</button>
+              <button id="btn-copy-logs" class="btn-secondary btn-compact" type="button" data-i18n="btn_copy_logs" title="Copiar al portapapeles" data-i18n-title="title_logger_copy">Copiar</button>
             </div>
           </div>
           <div id="logger-console" class="logger-console" role="log" aria-live="polite">
@@ -777,7 +819,7 @@
     <div id="about-modal" class="modal-backdrop" hidden>
       <div class="modal-card about-card" role="dialog" aria-modal="true" aria-labelledby="about-title">
         <div class="modal-header">
-          <h3 id="about-title" class="modal-title"><span data-i18n="about_title">Acerca de LiveAudio</span> <span class="about-version" data-i18n="app_version">v1.6.5</span></h3>
+          <h3 id="about-title" class="modal-title"><span data-i18n="about_title">Acerca de LiveAudio</span> <span class="about-version" data-i18n="app_version">v1.6.6</span></h3>
           <button id="btn-about-close" class="modal-btn-close" type="button" aria-label="Cerrar" data-i18n-aria-label="about_close">×</button>
         </div>
         <div class="modal-body about-body">
