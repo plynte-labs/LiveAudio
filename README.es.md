@@ -2,9 +2,9 @@
 
 por Plynte Labs / FranGuh
 
-[![Licencia: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Rust 2021](https://img.shields.io/badge/Rust-2021%20Edition-orange.svg)](https://www.rust-lang.org/) [![Tauri v2](https://img.shields.io/badge/Tauri-v2-blue.svg)](https://tauri.app/) [![DirectML](https://img.shields.io/badge/DirectML-DX12%20GPU-purple.svg)](https://learn.microsoft.com/en-us/windows/ai/directml/dml) [![Plataforma](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey.svg)](#requisitos-del-sistema)
+[![Licencia: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Rust 2021](https://img.shields.io/badge/Rust-2021%20Edition-orange.svg)](https://www.rust-lang.org/) [![Tauri v2](https://img.shields.io/badge/Tauri-v2-blue.svg)](https://tauri.app/) [![DirectML](https://img.shields.io/badge/DirectML-DX12%20GPU-purple.svg)](https://learn.microsoft.com/en-us/windows/ai/directml/dml) [![Plataforma](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey.svg)](#requisitos-del-sistema) [![Última versión](https://img.shields.io/github/v/release/plynte-labs/LiveAudio)](https://github.com/plynte-labs/LiveAudio/releases/latest)
 
-**Subtítulos en tiempo real y 100% locales para streamers.** LiveAudio captura tu micrófono o el audio del sistema, transcribe localmente en tu GPU o CPU mediante Whisper nativo sobre ONNX Runtime DirectML o CPU (y un motor NVIDIA CUDA opcional), y envía los subtítulos en vivo a OBS Studio sin depender de la nube. El audio y las transcripciones nunca salen de tu ordenador; la aplicación solo consulta GitHub Releases en busca de nuevas versiones cada 24 horas (se puede desactivar en Ajustes > Avanzado).
+**Subtítulos en tiempo real y 100% locales para streamers.** LiveAudio captura tu micrófono o el audio del sistema, transcribe localmente en tu GPU o CPU con NVIDIA Parakeet (recomendado) o Whisper sobre ONNX Runtime DirectML o CPU (y un motor NVIDIA CUDA opcional para Whisper), y envía los subtítulos en vivo a OBS Studio sin depender de la nube. El audio y las transcripciones nunca salen de tu ordenador; la aplicación solo consulta GitHub Releases en busca de nuevas versiones cada 24 horas (se puede desactivar en Ajustes > Avanzado).
 
 <img width="1917" height="1020" alt="LiveAudio v1.6.0" src="https://github.com/user-attachments/assets/7b4c167c-9473-4009-836a-c5cb3592b29f" />
 
@@ -17,13 +17,14 @@ por Plynte Labs / FranGuh
 Las primeras versiones (v1.2) estaban escritas en Python y consumían cerca de 1 GB de memoria RAM en reposo. En la versión v1.5 migramos los componentes de baja latencia a Rust, y ahora LiveAudio es **100% Rust Nativo + Tauri 2** con **CERO dependencias de Python**:
 
 ```
-Micrófono / Loopback ──► Rust (Captura CPAL) ──► Rust (Silero VAD, ONNX) ──► Rust ASR (Whisper, ONNX Runtime DirectML/CPU)
+Micrófono / Loopback ──► Rust (Captura CPAL) ──► Rust (Silero VAD, ONNX) ──► Rust ASR (Parakeet / Whisper, ONNX Runtime DirectML/CPU)
                                                                                        │
                               Overlay OBS ◄── Rust (WebSocket / HTTP Tokio) ◄──────────┘
 ```
 
 - **Núcleo y Pipeline 100% Rust Nativo:** Captura de audio (CPAL), detección de actividad de voz (Silero VAD en ONNX Runtime), motor de transcripción Whisper ASR en Rust nativo con aceleración DirectX 12 mediante ONNX Runtime DirectML (NVIDIA, AMD e Intel) y CPU multi-hilo, motor NVIDIA CUDA opcional sobre CTranslate2, servidor WebSocket y persistencia de configuración.
 - **Cero Requisito de Python:** No requiere instalar Python, crear entornos virtuales (`.venv`) ni configurar CUDA. La versión de Windows incluye `DirectML.dll` y `onnxruntime.dll` (`1.24.4-directml`) listos para usar con cualquier tarjeta gráfica compatible con DirectX 12.
+- **Parakeet recomendado sobre Whisper:** NVIDIA Parakeet-TDT 0.6B v3 (CC-BY-4.0) corre sobre el mismo stack de ONNX Runtime (int8 en CPU, DirectML en GPU, se descarga bajo demanda). Cubre 25 idiomas europeos incluyendo español e inglés, rara vez alucina texto en silencio o ruido, y en nuestro benchmark fue cerca del doble de rápido que Whisper `small` en CPU. Elige Whisper para otros idiomas, para traducir al inglés, o cuando necesites un prompt de contexto.
 - **Supervisión y Seguridad de Procesos:** Win32 Job Objects en Windows y `PR_SET_PDEATHSIG` en Linux garantizan un apagado limpio con 0 procesos huérfanos o zombies.
 - **Canales de Alta Velocidad:** El flujo de audio, VAD, fragmentos ASR y emisión a OBS se comunican mediante canales asíncronos sin bloqueos.
 
@@ -88,7 +89,7 @@ Elige el estilo visual desde la pestaña **Subtítulos** sin reiniciar la aplica
 
 ---
 
-## Novedades Principales de v1.6.0
+## Novedades Principales de v1.6.6
 
 ### 0. Actualizador Integrado con Protección de Transmisiones (Stream-Safe Updater)
 - **Bloqueo de Transmisión Activa:** Comprobación periódica cada 24 h en GitHub Releases. Las descargas e instalaciones se bloquean automáticamente si la transcripción está activa o si hay clientes de OBS conectados.
