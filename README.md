@@ -2,7 +2,7 @@
 
 by Plynte Labs / FranGuh
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Rust 2021](https://img.shields.io/badge/Rust-2021%20Edition-orange.svg)](https://www.rust-lang.org/) [![Tauri v2](https://img.shields.io/badge/Tauri-v2-blue.svg)](https://tauri.app/) [![DirectML](https://img.shields.io/badge/DirectML-DX12%20GPU-purple.svg)](https://learn.microsoft.com/en-us/windows/ai/directml/dml) [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey.svg)](#system-requirements)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Rust 2021](https://img.shields.io/badge/Rust-2021%20Edition-orange.svg)](https://www.rust-lang.org/) [![Tauri v2](https://img.shields.io/badge/Tauri-v2-blue.svg)](https://tauri.app/) [![DirectML](https://img.shields.io/badge/DirectML-DX12%20GPU-purple.svg)](https://learn.microsoft.com/en-us/windows/ai/directml/dml) [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey.svg)](#system-requirements) [![Latest Release](https://img.shields.io/github/v/release/plynte-labs/LiveAudio)](https://github.com/plynte-labs/LiveAudio/releases/latest)
 
 **Real-time, 100% local subtitles for streamers.** LiveAudio captures your mic or system audio, transcribes it locally on your GPU or CPU with NVIDIA Parakeet (recommended) or Whisper on ONNX Runtime DirectML or CPU (plus an optional NVIDIA CUDA engine for Whisper), and streams live subtitles to OBS Studio with zero cloud reliance. Audio and transcripts never leave your machine; the application only queries GitHub Releases for updates every 24 hours (can be toggled off in Settings > Advanced).
 
@@ -17,7 +17,7 @@ by Plynte Labs / FranGuh
 Early versions (v1.2) were written in Python and consumed nearly 1 GB of RAM sitting idle. In v1.5 performance-critical pipelines were moved to Rust, and now LiveAudio is **100% Native Rust + Tauri 2** with **ZERO Python dependencies**:
 
 ```
-Mic / Loopback ──► Rust (CPAL Capture) ──► Rust (Silero VAD, ONNX) ──► Rust ASR (Whisper, ONNX Runtime DirectML/CPU)
+Mic / Loopback ──► Rust (CPAL Capture) ──► Rust (Silero VAD, ONNX) ──► Rust ASR (Parakeet / Whisper, ONNX Runtime DirectML/CPU)
                                                                                 │
                                    OBS Overlay ◄── Rust (Tokio WebSocket / HTTP) ◄──────┘
 ```
@@ -89,7 +89,7 @@ Choose your style on the **Subtitles** tab without restarting the app:
 
 ---
 
-## Key Highlights of v1.6.0
+## Key Highlights of v1.6.6
 
 ### 0. Stream-Safe In-App Updater (v1.6.0+)
 - **Stream Safety Gate:** LiveAudio automatically checks GitHub Releases for updates every 24h. Downloads and installations are strictly blocked while live transcription is running, OBS clients are connected, or monitor mode is active.
