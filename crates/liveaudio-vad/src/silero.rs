@@ -47,6 +47,9 @@ impl SileroVad {
         ensure_onnx_runtime_initialized()?;
         let session = Session::builder()
             .map_err(|e| VadError::InferenceError(format!("Session builder failed: {}", e)))?
+            // The default pool keeps several cores spinning between frames, for a model this small.
+            .with_intra_threads(1)
+            .map_err(|e| VadError::InferenceError(format!("Thread setup failed: {}", e)))?
             .commit_from_memory(model_bytes)
             .map_err(|e| VadError::ModelNotLoaded(format!("Failed to load ONNX model: {}", e)))?;
 
