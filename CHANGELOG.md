@@ -4,6 +4,14 @@ Todos los cambios notables de LiveAudio se documentan aquí.
 
 ---
 
+## [1.6.7] - 2026-12-26
+
+### Fixed
+
+- **High CPU use while listening** — The voice detector kept several CPU cores busy the whole time transcription was running, even in silence. On an 8-core test PC the app went from about 2.7 cores to 0.02, with identical voice detection. It affected every version since 1.5.0, with any model or compute device.
+
+---
+
 ## [1.6.6] - 2026-12-01
 
 ### Added
